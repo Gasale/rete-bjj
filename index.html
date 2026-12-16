@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Rete BJJ</title>
+  <link rel="stylesheet" href="style.css?v=5">
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cytoscape@3/dist/cytoscape.min.js"></script>
+</head>
+<body>
+  <section id="login" class="screen hidden">
+    <div class="login-card">
+      <div class="logo">◉</div>
+      <h1>Rete BJJ</h1>
+      <p class="muted">Accesso solo su invito. Inserisci la tua e-mail: riceverai un link di accesso.</p>
+      <form id="login-form">
+        <input id="login-email" type="email" required placeholder="E-mail" autocomplete="email">
+        <button type="submit">Invia link di accesso</button>
+      </form>
+      <p id="login-msg" class="muted"></p>
+    </div>
+  </section>
+
+  <section id="app" class="screen hidden">
+    <header>
+      <div class="brand">◉ Rete BJJ</div>
+      <div id="map-switch" class="hidden" role="group" aria-label="Scegli mappa">
+        <button type="button" data-map="student">Mappa allievo</button>
+        <button type="button" data-map="template">Modello</button>
+      </div>
+      <select id="student-select" class="hidden" aria-label="Scegli allievo"></select>
+      <span id="who" class="muted"></span>
+      <button id="logout" class="ghost sm">Esci</button>
+    </header>
+    <main>
+      <div id="graph-wrap">
+        <div id="graph"></div>
+        <div id="empty" class="hidden">La mappa è ancora vuota.<br><span class="muted">Qui compaiono le tecniche fatte a lezione.</span></div>
+        <div id="legend"></div>
+      </div>
+      <aside id="panel">
+        <div id="panel-dynamic"></div>
+        <div id="panel-tools"></div>
+      </aside>
+    </main>
+  </section>
+
+  <script src="config.js?v=5"></script>
+  <script src="app.js?v=5"></script>
+</body>
+</html>
