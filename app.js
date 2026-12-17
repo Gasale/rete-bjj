@@ -1,4 +1,7 @@
 // BJJ-Netz – eine Map pro Schüler, dazu die Vorlage («Modello», student_id null), die nur der Trainer sieht
+// Abgelaufener Login-Link: Supabase meldet das in der Adresse, bevor die Bibliothek sie aufräumt
+const linkError = /error_code=|error=/.test(location.hash + location.search);
+if (linkError) history.replaceState(null, '', location.pathname);
 const sb = supabase.createClient(window.BJJ_CONFIG.url, window.BJJ_CONFIG.key);
 
 const KINDS = {
@@ -17,6 +20,8 @@ const S = {
   sel: null,          // { type: 'node' | 'edge', id }
   connect: null,      // { from, label }
   focusSession: null, // Session-ID, deren Neuronen leuchten
+  loading: false,     // Map wird gerade neu geladen
+  retry: null,        // nach einem Ladefehler: was «Riprova» tun soll
 };
 let cy = null;
 
@@ -33,21 +38,26 @@ const nodeById = (id) => S.nodes.find((n) => n.id === id);
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD
 const fmtDate = (d) => new Date(d + 'T00:00:00').toLocaleDateString('it-IT',
   { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
+const countLabel = (n) => (n === 1 ? '1 tecnica' : `${n} tecniche`);
 const sessionNodeIds = (s) => (s?.session_nodes || []).map((x) => x.node_id);
 const safeUrl = (u) => {
   try { const x = new URL(u); return ['http:', 'https:'].includes(x.protocol) ? x.href : null; }
   catch { return null; }
 };
 function toast(msg, bad = false) {
+  if ([...document.querySelectorAll('.toast')].some((x) => x.textContent === msg)) return;
   const t = document.createElement('div');
   t.className = 'toast' + (bad ? ' bad' : '');
   t.textContent = msg;
+  t.setAttribute('role', bad ? 'alert' : 'status');
   document.body.append(t);
-  setTimeout(() => t.remove(), 3500);
+  setTimeout(() => t.remove(), bad ? 7000 : 3500);
 }
+const errText = (e) => (/fetch|network|load failed/i.test(e.message || '')
+  ? 'Connessione assente. Controlla internet e riprova.' : (console.error(e), 'Qualcosa è andato storto. Riprova.'));
 async function q(promise) {
   const { data, error } = await promise;
-  if (error) { toast('Errore: ' + error.message, true); throw error; }
+  if (error) { toast(errText(error), true); throw error; }
   return data;
 }
 function show(id) {
@@ -59,32 +69,47 @@ function show(id) {
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const email = $('#login-email').value.trim();
-  $('#login-msg').textContent = 'Invio …';
+  const btn = $('#login-form button');
+  btn.disabled = true;
+  $('#login-msg').textContent = 'Invio…';
   const { error } = await sb.auth.signInWithOtp({
     email,
     // Nur bestehende Konten: neue Schüler lädt der Trainer ein
     options: { emailRedirectTo: location.origin + location.pathname, shouldCreateUser: false },
   });
   $('#login-msg').textContent = error
-    ? (error.status === 429 ? 'Troppe richieste. Riprova tra un’ora.'
+    ? (/after \d+ second/.test(error.message) ? 'Link già richiesto: controlla la posta o riprova tra un minuto.'
+      : error.status === 429 ? 'Troppe richieste. Riprova più tardi.'
       : /signups not allowed/i.test(error.message) ? 'Questa e-mail non è abilitata. Chiedi al tuo istruttore.'
-      : 'Errore: ' + error.message)
-    : 'Link inviato! Controlla la tua casella di posta e apri il link.';
+      : errText(error))
+    : 'Link inviato! Controlla la tua casella di posta (anche lo spam) e apri il link.';
+  setTimeout(() => { btn.disabled = false; }, error ? 0 : 60000);
 });
-$('#logout').addEventListener('click', () => sb.auth.signOut());
+$('#logout').addEventListener('click', () => sb.auth.signOut({ scope: 'local' }));
+if (linkError) $('#login-msg').textContent = 'Link scaduto o già usato. Richiedine uno nuovo.';
 
 let bootedFor = null;
 sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => boot(session), 0); });
 
 async function boot(session) {
-  if (!session) { bootedFor = null; show('login'); return; }
-  if (bootedFor === session.user.id) return;
+  // Abgemeldet oder anderes Konto: neu laden, damit nichts vom vorigen Nutzer stehen bleibt
+  if (bootedFor && bootedFor !== session?.user.id) { location.reload(); return; }
+  if (!session) { show('login'); return; }
+  if (bootedFor) return;
   bootedFor = session.user.id;
   show('app');
+  clearNet();
+  try { await start(session); } catch (_) {
+    bootedFor = null;
+    failed(() => boot(session));
+  }
+}
+
+async function start(session) {
   S.me = await q(sb.from('profiles').select('*').eq('id', session.user.id).single());
   $('#who').textContent = (S.me.full_name || S.me.email || '') + (isTrainer() ? ' · Istruttore' : '');
   S.map = isTrainer() && localStorage.getItem('bjj-map') === 'template' ? 'template' : 'student';
-  if (isTrainer()) { await loadStudents(); await loadTemplate(); }
+  if (isTrainer()) { await loadStudents(); await loadTemplate().catch(() => {}); }
   else S.studentId = S.me.id;
   renderSwitch();
   await loadNet();
@@ -104,10 +129,13 @@ function renderSwitch() {
 $('#map-switch').addEventListener('click', async (e) => {
   const map = e.target.closest('button')?.dataset.map;
   if (!map || map === S.map) return;
-  if (inTemplate()) await loadTemplate();
+  const reload = inTemplate();
   S.map = map;
+  S.lessonDate = null;
   localStorage.setItem('bjj-map', map);
+  clearNet();
   renderSwitch();
+  if (reload) await loadTemplate().catch(() => {});
   loadNet();
 });
 
@@ -123,31 +151,47 @@ async function loadStudents() {
 }
 $('#student-select').addEventListener('change', (e) => {
   S.studentId = e.target.value;
+  S.lessonDate = null;
   localStorage.setItem('bjj-student', S.studentId);
   loadNet();
 });
 
 // ---------- Daten laden ----------
 let loadNo = 0;
+// Alte Map sofort ausräumen, damit nichts beim falschen Schüler gespeichert wird
+function clearNet() {
+  Object.assign(S, { nodes: [], edges: [], sessions: [], sel: null, connect: null, focusSession: null, loading: true, retry: null });
+  cy?.elements().remove();
+  $('#empty').classList.add('hidden');
+  $('#panel-tools').innerHTML = '';
+  render();
+}
+function failed(retry) { Object.assign(S, { loading: false, retry }); render(); }
+
 async function loadNet({ keep = false } = {}) {
   const no = ++loadNo;
-  if (!keep) { S.sel = null; S.connect = null; S.focusSession = null; }
+  if (!keep) clearNet();
+  const fresh = S.loading;
   let nodes = [], edges = [], sessions = [];
   if (hasMap()) {
     const owner = ownerId();
     const mine = (query) => (owner ? query.eq('student_id', owner) : query.is('student_id', null));
-    [nodes, edges, sessions] = await Promise.all([
+    try { [nodes, edges, sessions] = await Promise.all([
       q(mine(sb.from('nodes').select('*'))),
       q(mine(sb.from('edges').select('*'))),
       owner ? q(mine(sb.from('sessions').select('*, session_nodes(node_id)'))
         .order('session_date', { ascending: false }).order('created_at', { ascending: false })) : [],
-    ]);
+    ]); } catch (err) {
+      if (!fresh) throw err;
+      if (no === loadNo) failed(() => loadNet());
+      return;
+    }
   }
   if (no !== loadNo) return; // inzwischen wurde eine andere Map gewählt
-  Object.assign(S, { nodes, edges, sessions });
+  Object.assign(S, { nodes, edges, sessions, loading: false, retry: null });
   if (S.sel?.type === 'node' && !nodeById(S.sel.id)) S.sel = null;
   if (S.sel?.type === 'edge' && !S.edges.some((e) => e.id === S.sel.id)) S.sel = null;
-  drawGraph(!keep);
+  drawGraph(fresh);
   render();
   renderTools();
 }
@@ -158,7 +202,7 @@ const STYLE = [
     'background-color': '#888', width: 'data(size)', height: 'data(size)',
     'border-width': 2, 'border-color': '#0a0f1d',
     label: 'data(label)', color: '#e6ecff', 'font-size': 'data(font)', 'min-zoomed-font-size': 7,
-    'text-valign': 'bottom', 'text-margin-y': 6,
+    'text-valign': 'bottom', 'text-margin-y': 6, 'text-wrap': 'wrap', 'text-max-width': 'data(wrap)',
     'text-outline-color': '#0a0f1d', 'text-outline-width': 2,
     'underlay-color': '#888', 'underlay-padding': 6, 'underlay-opacity': 0.18, 'underlay-shape': 'ellipse',
     'transition-property': 'opacity, underlay-opacity, underlay-padding', 'transition-duration': '200ms',
@@ -167,10 +211,10 @@ const STYLE = [
     selector: `node[kind="${k}"]`, style: { 'background-color': v.color, 'underlay-color': v.color },
   })),
   { selector: 'edge', style: {
-    width: 1.6, 'line-color': '#34456f', 'curve-style': 'bezier',
-    'target-arrow-shape': 'triangle', 'target-arrow-color': '#34456f', 'arrow-scale': 0.8,
-    label: 'data(label)', 'font-size': 'data(font)', 'min-zoomed-font-size': 7, color: '#8a97b8', 'text-rotation': 'autorotate',
-    'text-background-color': '#0a0f1d', 'text-background-opacity': 0.8, 'text-background-padding': 2,
+    width: 1.6, 'line-color': '#4a5f95', 'curve-style': 'bezier',
+    'target-arrow-shape': 'triangle', 'target-arrow-color': '#4a5f95', 'arrow-scale': 0.8,
+    label: 'data(label)', 'font-size': 'data(font)', 'min-zoomed-font-size': 7, color: '#8a97b8', 'text-opacity': 'data(show)', 'text-rotation': 'autorotate',
+    'text-background-color': '#0a0f1d', 'text-background-opacity': (e) => 0.8 * e.data('show'), 'text-background-padding': 2,
     'transition-property': 'opacity, line-color, width', 'transition-duration': '200ms',
   } },
   { selector: 'node.last', style: {
@@ -189,12 +233,12 @@ function drawGraph(fit) {
   const els = [
     ...S.nodes.map((n) => ({
       group: 'nodes',
-      data: { id: n.id, label: n.title, kind: n.kind, size: 26, font: 11 },
+      data: { id: n.id, label: n.title, kind: n.kind, size: 26, font: 11, wrap: 130 },
       position: n.pos_x != null ? { x: n.pos_x, y: n.pos_y } : undefined,
     })),
     ...S.edges.map((e) => ({
       group: 'edges',
-      data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 9 },
+      data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 9, show: 1 },
     })),
   ];
   if (!cy) {
@@ -220,6 +264,9 @@ function drawGraph(fit) {
   } else {
     cy.viewport(view);
   }
+  $('#empty').innerHTML = inTemplate()
+    ? 'Il modello è ancora vuoto.<br><span class="muted">Aggiungi la prima tecnica.</span>'
+    : 'La mappa è ancora vuota.<br><span class="muted">Qui compaiono le tecniche fatte a lezione.</span>';
   $('#empty').classList.toggle('hidden', S.nodes.length > 0 || !hasMap());
   applyClasses();
 }
@@ -254,10 +301,14 @@ function rescale() {
   cy.batch(() => {
     cy.nodes().forEach((n) => {
       const pos = n.data('kind') === 'position';
-      const readable = pos || n.hasClass('active');
-      n.data({ size: Math.max(pos ? 30 : 26, (pos ? 14 : 8) / z), font: readable ? Math.max(11, 10 / z) : 11 });
+      const readable = pos || S.nodes.length <= BIG_NET || n.hasClass('active');
+      const font = readable ? Math.max(11, 10 / z) : 11;
+      n.data({ size: Math.max(pos ? 30 : 26, (pos ? 14 : 8) / z), font, wrap: font * 12 });
     });
-    cy.edges().forEach((e) => e.data('font', e.hasClass('active') ? Math.max(9, 8.5 / z) : 9));
+    cy.edges().forEach((e) => {
+      const on = e.hasClass('active');
+      e.data({ font: on ? Math.max(9, 8.5 / z) : 9, show: on || 9 * z >= 7 ? 1 : 0 });
+    });
   });
 }
 
@@ -272,8 +323,14 @@ function viewFor(eles, maxZoom) {
 
 // In grossen Netzen zur Auswahl fahren, ohne Auswahl (oder beim Verbinden) alles zeigen
 function moveView() {
-  if (!cy || S.nodes.length <= BIG_NET || $('#new-session')?.open) return;
+  if (!cy || !S.nodes.length || $('#new-session')?.open) return;
   const active = cy.elements('.active');
+  if (S.nodes.length <= BIG_NET) { // kleine Netze nur bewegen, wenn Nachbarn aus dem Bild fallen
+    const b = active.length ? active.renderedBoundingBox({ includeLabels: false, includeUnderlays: false }) : null;
+    if (!b || (b.x1 >= 0 && b.y1 >= 0 && b.x2 <= cy.width() && b.y2 <= cy.height() - $('#legend').offsetHeight)) return;
+    cy.stop().animate(viewFor(active, cy.zoom()), { duration: 350 });
+    return;
+  }
   const v = viewFor(S.connect || !active.length ? cy.elements() : active, 1.2);
   cy.stop().animate({ zoom: v.zoom, pan: v.pan }, { duration: 350 });
 }
@@ -284,7 +341,8 @@ function bindGraph() {
     if (S.connect) {
       const { from, label } = S.connect;
       S.connect = null;
-      if (from !== id) await addEdge(from, id, label);
+      if (from !== id) await addEdge(from, id, label)
+        .catch(() => loadNet({ keep: true })).catch(() => { applyClasses(); render(); });
       else { applyClasses(); render(); }
       return;
     }
@@ -297,11 +355,13 @@ function bindGraph() {
     S.sel = { type: 'node', id };
     S.focusSession = null;
     applyClasses(); render(); moveView();
+    if (!sessForm?.open) $('#panel').scrollTop = 0;
   });
   cy.on('tap', 'edge', (e) => {
     S.sel = { type: 'edge', id: e.target.id() };
     S.focusSession = null; S.connect = null;
     applyClasses(); render();
+    $('#panel').scrollTop = 0;
   });
   cy.on('tap', (e) => {
     if (e.target !== cy) return;
@@ -310,7 +370,14 @@ function bindGraph() {
   });
   cy.on('dragfree', 'node', (e) => { if (isTrainer()) savePositions(e.target); });
   cy.on('zoom', rescale);
-  window.addEventListener('resize', () => cy.resize());
+  let width = cy.width();
+  window.addEventListener('resize', () => {
+    cy.resize();
+    if (cy.width() === width || !S.nodes.length) return;
+    width = cy.width(); // Handy gedreht oder Fenster verändert: neu einpassen
+    const active = cy.elements('.active');
+    cy.viewport(viewFor(S.nodes.length > BIG_NET && active.length ? active : cy.elements(), 1.4));
+  });
 }
 
 function renderLegend() {
@@ -321,12 +388,14 @@ function renderLegend() {
 
 // ---------- Schreiben (nur Trainer) ----------
 async function savePositions(coll) {
-  await Promise.all(coll.map((n) => {
+  const done = await Promise.all(coll.map((n) => {
     const { x, y } = n.position();
     const node = nodeById(n.id());
     if (node) Object.assign(node, { pos_x: x, pos_y: y });
     return sb.from('nodes').update({ pos_x: x, pos_y: y }).eq('id', n.id());
   }));
+  const bad = done.find((r) => r.error);
+  if (bad) toast('Posizione non salvata. ' + errText(bad.error), true);
 }
 
 async function addNode(fields) {
@@ -339,7 +408,15 @@ async function addNode(fields) {
     pos = { x: p.x + Math.cos(a) * 110, y: p.y + Math.sin(a) * 110 };
   } else {
     const ext = cy.extent();
-    pos = { x: (ext.x1 + ext.x2) / 2 + (Math.random() - 0.5) * 80, y: (ext.y1 + ext.y2) / 2 + (Math.random() - 0.5) * 80 };
+    pos = { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 };
+  }
+  // Freien Platz in der Nähe suchen, damit Neuronen nicht aufeinander liegen
+  const start = pos;
+  const gap = (p) => cy.nodes().reduce((m, n) => Math.min(m, Math.hypot(n.position('x') - p.x, n.position('y') - p.y)), Infinity);
+  for (let i = 1, best = gap(pos); i < 200 && best < 95; i++) {
+    const a = i * 2.4, r = 45 * Math.sqrt(i);
+    const p = { x: start.x + Math.cos(a) * r, y: start.y + Math.sin(a) * r };
+    if (gap(p) > best) { pos = p; best = gap(p); }
   }
   const node = await q(sb.from('nodes')
     .insert({ ...fields, student_id: ownerId(), pos_x: pos.x, pos_y: pos.y }).select().single());
@@ -347,16 +424,27 @@ async function addNode(fields) {
   return node;
 }
 
+// Text ergänzen, ohne ihn bei einem zweiten Versuch zu verdoppeln
+const joinText = (a, b) => (a && b ? (`\n${a}\n`.includes(`\n${b}\n`) ? a : a + '\n' + b) : a || b || null);
+
 // Technik eintragen: neu anlegen oder die vorhandene ergänzen, auf Wunsch gleich in die Lektion des Tages
 async function logNode({ title, kind, notes }, videos, date) {
-  const old = S.nodes.find((n) => sameTitle(n.title, title));
+  // Schüler und Lektionen vor dem ersten Warten festhalten: die Auswahl kann inzwischen wechseln
+  const owner = ownerId();
+  const lesson = date ? await findLesson(owner, date) : null;
+  let old = S.nodes.find((n) => sameTitle(n.title, title));
+  if (!old) { // vielleicht bei einem abgebrochenen Versuch schon gespeichert
+    const same = sb.from('nodes').select('*').eq('title', title.trim());
+    [old] = await q(owner ? same.eq('student_id', owner) : same.is('student_id', null));
+  }
+  if (ownerId() !== owner) throw new Error('Map gewechselt');
   let id = old?.id;
   if (old) {
     const merged = [...videosOf(old), ...videos.filter((v) => !videosOf(old).some((x) => x.url === v.url))];
     if (merged.length > MAX_VIDEOS) { toast(`Massimo ${MAX_VIDEOS} video per tecnica.`, true); return; }
     if (notes || videos.length) {
       await q(sb.from('nodes').update({
-        notes: [old.notes, notes].filter(Boolean).join('\n') || null, videos: merged,
+        notes: joinText(old.notes, notes), videos: merged,
       }).eq('id', id));
     }
     S.sel = { type: 'node', id };
@@ -364,36 +452,63 @@ async function logNode({ title, kind, notes }, videos, date) {
     id = (await addNode({ title: title.trim(), kind, notes, videos })).id;
   }
   if (date) {
-    const s = S.sessions.find((x) => x.session_date === date)
-      || await q(sb.from('sessions').insert({ student_id: S.studentId, session_date: date }).select().single());
+    const s = lesson
+      || await q(sb.from('sessions').insert({ student_id: owner, session_date: date }).select().single());
     if (!sessionNodeIds(s).includes(id)) {
       await q(sb.from('session_nodes').insert({ session_id: s.id, node_id: id }));
     }
   }
-  S.focusSession = null;
+  if (ownerId() !== owner) { toast('Salvato'); return; }
+  S.focusSession = null; S.sel = null; sentForm = 'new-node:';
   await loadNet({ keep: true });
-  toast(old ? `«${old.title}» era già nella mappa: aggiornato` : `«${title.trim()}» aggiunto`);
+  // Formular im Blick behalten: meistens folgt gleich die nächste Technik
+  $('#new-node')?.scrollIntoView({ block: 'start' });
+  if (matchMedia('(pointer: fine)').matches) $('#new-node [name="title"]')?.focus();
+  const here = cy.getElementById(id);
+  if (here.length && S.nodes.length > 1) cy.stop().animate(viewFor(cy.elements(), 1.4), { duration: 300 });
+  toast(old ? `«${old.title}» era già nella mappa: aggiornata` : `«${title.trim()}» aggiunta`);
 }
 
 async function addEdge(from, to, label) {
   const exists = S.edges.some((e) =>
     (e.source_id === from && e.target_id === to) || (e.source_id === to && e.target_id === from));
   if (exists) { toast('Questo collegamento esiste già.', true); applyClasses(); render(); return; }
+  const owner = ownerId();
   const edge = await q(sb.from('edges')
     .insert({ student_id: ownerId(), source_id: from, target_id: to, label: label || null }).select().single());
+  if (ownerId() !== owner) { toast('Collegato'); return; }
   S.sel = { type: 'edge', id: edge.id };
   await loadNet({ keep: true });
   toast('Collegato');
 }
 
+// Lektion des Tages, auch wenn sie auf dem Bildschirm noch fehlt
+async function findLesson(owner, date) {
+  return S.sessions.find((x) => x.session_date === date)
+    || (await q(sb.from('sessions').select('*, session_nodes(node_id)').eq('student_id', owner).eq('session_date', date)))[0];
+}
+
 async function addSession(fields, nodeIds) {
-  const s = await q(sb.from('sessions').insert({ ...fields, student_id: S.studentId }).select().single());
-  if (nodeIds.length) {
-    await q(sb.from('session_nodes').insert(nodeIds.map((node_id) => ({ session_id: s.id, node_id }))));
+  const owner = ownerId();
+  // Pro Tag eine Lektion: gibt es sie schon (z. B. durch eine eingetragene Technik), wird sie ergänzt
+  const old = await findLesson(owner, fields.session_date);
+  if (ownerId() !== owner) throw new Error('Map gewechselt');
+  let s = old;
+  if (!old) {
+    s = await q(sb.from('sessions').insert({ ...fields, student_id: owner }).select().single());
+  } else if (fields.notes || fields.next_focus) {
+    await q(sb.from('sessions').update({
+      notes: joinText(old.notes, fields.notes), next_focus: joinText(old.next_focus, fields.next_focus),
+    }).eq('id', old.id));
   }
-  S.sel = null; S.focusSession = null;
+  const add = nodeIds.filter((id) => !sessionNodeIds(old).includes(id));
+  if (add.length) {
+    await q(sb.from('session_nodes').insert(add.map((node_id) => ({ session_id: s.id, node_id }))));
+  }
+  if (ownerId() !== owner) { toast('Salvato'); return; }
+  S.sel = null; S.focusSession = null; sentForm = 'new-session:';
   await loadNet({ keep: true });
-  toast('Lezione salvata');
+  toast(old ? 'Lezione aggiornata' : 'Lezione salvata');
 }
 
 // ---------- Videos ----------
@@ -454,15 +569,15 @@ function nodeBlock(n) {
       const arrow = e.source_id === n.id ? '→' : '←';
       return chipNode(other, e.label ? ` <i>${arrow} ${h(e.label)}</i>` : ` <i>${arrow}</i>`);
     }).join('')}</div>` : ''}
-    ${practiced.length ? `<div class="kicker" style="margin-top:.6rem">Allenato il</div><div class="chips">${practiced.map((s) =>
+    ${practiced.length ? `<div class="kicker" style="margin-top:.6rem">Allenata il</div><div class="chips">${practiced.map((s) =>
       `<button class="chip" data-act="focus-session" data-id="${s.id}">${fmtDate(s.session_date)}</button>`).join('')}</div>` : ''}
   </div>`;
   if (isTrainer()) {
-    html += `<form class="card" data-form="connect">
+    html += `<form class="card" data-form="connect" data-id="${n.id}">
       <h3>Collega</h3>
       <label>Etichetta (facoltativa)</label>
       <input name="label" placeholder="es. porta a, contrattacco, setup">
-      <div class="row"><button type="submit">Collega → tocca il neurone di arrivo</button></div>
+      <div class="row"><button type="submit">Scegli la tecnica da collegare</button></div>
     </form>
     <details class="card"><summary>Modifica</summary>
       <form data-form="edit-node" data-id="${n.id}">
@@ -472,7 +587,7 @@ function nodeBlock(n) {
         ${videoFields(videos)}
         <div class="row">
           <button type="submit">Salva</button>
-          <button type="button" class="danger" data-act="delete-node" data-id="${n.id}">Elimina neurone</button>
+          <button type="button" class="danger" data-act="delete-node" data-id="${n.id}">Elimina tecnica</button>
         </div>
       </form>
     </details>`;
@@ -500,6 +615,12 @@ function edgeBlock(e) {
 
 function render() {
   const p = $('#panel-dynamic');
+  if (S.loading) { p.innerHTML = '<p class="muted">Carico…</p>'; return; }
+  if (S.retry) {
+    p.innerHTML = `<div class="card"><h3>Caricamento non riuscito</h3><p>Controlla la connessione e riprova.</p>
+      <button data-act="retry">Riprova</button></div>`;
+    return;
+  }
   if (isTrainer() && !inTemplate() && !S.students.length) {
     p.innerHTML = `<div class="card"><h3>Ancora nessun allievo</h3>
       <p>Gli allievi entrano solo su invito. Appena un allievo è invitato,
@@ -508,7 +629,7 @@ function render() {
   }
   let html = '';
   if (S.connect) {
-    html += `<div class="banner">Ora tocca il neurone di arrivo.
+    html += `<div class="banner">Ora tocca nella mappa la tecnica da collegare.
       <button class="ghost sm" data-act="cancel-connect">Annulla</button></div>`;
   }
   if (S.sel?.type === 'node' && nodeById(S.sel.id)) html += nodeBlock(nodeById(S.sel.id));
@@ -518,8 +639,8 @@ function render() {
   } else if (S.focusSession) {
     html += sessionBlock(S.sessions.find((s) => s.id === S.focusSession), 'Lezione');
   } else if (inTemplate()) {
-    html += `<div class="card"><h3>Modello</h3><p class="muted">La tua rete di riferimento: la vedi solo tu.
-      Tocca un neurone per note e video. I nomi ti vengono suggeriti quando compili la mappa di un allievo.</p></div>`;
+    html += `<div class="card"><h3>Modello</h3><p class="muted">La tua mappa di riferimento: la vedi solo tu.
+      Tocca una tecnica per note e video. I nomi ti vengono suggeriti quando compili la mappa di un allievo.</p></div>`;
   } else if (S.sessions.length) {
     html += sessionBlock(S.sessions[0], 'L’ultima volta');
   } else {
@@ -530,10 +651,24 @@ function render() {
   if (S.sessions.length) {
     html += `<div class="card history"><h3>Storico</h3>${S.sessions.map((s) =>
       `<button data-act="focus-session" data-id="${s.id}" class="${S.focusSession === s.id ? 'on' : ''}">
-        <span>${fmtDate(s.session_date)}</span><span class="muted">${sessionNodeIds(s).length} neuroni</span>
+        <span>${fmtDate(s.session_date)}</span><span class="muted">${countLabel(sessionNodeIds(s).length)}</span>
       </button>`).join('')}</div>`;
   }
+  const drafts = readDrafts(p).filter((d) => d.dirty);
   p.innerHTML = html;
+  writeDrafts(p, drafts);
+  linkLabels(p);
+}
+
+// Beschriftungen mit ihren Feldern verbinden (Vorlesefunktion, Antippen)
+let fieldNo = 0;
+function linkLabels(root) {
+  root.querySelectorAll('label:not([for])').forEach((l) => {
+    const x = l.nextElementSibling;
+    if (!x?.matches('input, select, textarea')) return;
+    x.id ||= 'f' + (++fieldNo);
+    l.htmlFor = x.id;
+  });
 }
 
 // ---------- Trainer-Werkzeuge ----------
@@ -542,38 +677,80 @@ function kindOptions(sel) {
     `<option value="${k}" ${k === sel ? 'selected' : ''}>${v.label}</option>`).join('');
 }
 
+// Angefangene Eingaben über das Neuzeichnen retten (ausser im gerade abgeschickten Formular)
+let sentForm = null, sentFields = ''; // wer während des Speicherns weitertippt, verliert nichts
+const snapshot = (f) => JSON.stringify([...new FormData(f)]);
+const formKey = (f) => `${f.dataset.form}:${f.dataset.id || ''}`;
+const isDirty = (x) => (x.type === 'checkbox' ? x.checked !== x.defaultChecked
+  : x.tagName === 'SELECT' ? [...x.options].some((o) => o.selected !== o.defaultSelected) : x.value !== x.defaultValue);
+function readDrafts(t) {
+  return [...t.querySelectorAll('form')].filter((f) => formKey(f) !== sentForm || snapshot(f) !== sentFields).map((f) => {
+    const named = [...f.elements].filter((x) => x.name);
+    return {
+      key: formKey(f), open: f.closest('details')?.open, dirty: named.some(isDirty),
+      fields: named.map((x) => ({ name: x.name, value: x.value, checked: x.checked })),
+    };
+  });
+}
+function writeDrafts(t, drafts) {
+  drafts.forEach((d) => {
+    const f = [...t.querySelectorAll('form')].find((x) => formKey(x) === d.key);
+    if (!f) return;
+    if (f.closest('details')) f.closest('details').open = d.open;
+    if (!d.dirty) return;
+    const seen = {};
+    d.fields.forEach((x) => {
+      const same = [...f.elements].filter((y) => y.name === x.name);
+      if (x.name === 'n') { const box = same.find((y) => y.value === x.value); if (box) box.checked = x.checked; return; }
+      const el = same[seen[x.name] = (seen[x.name] ?? -1) + 1];
+      if (el) el.value = x.value;
+      if (x.value) el?.closest('.video-row')?.classList.remove('hidden');
+    });
+  });
+}
+// App blieb über Nacht offen: unberührte Datumsfelder auf heute stellen
+let shownDay = today();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || shownDay === today()) return;
+  document.querySelectorAll('#panel-tools input[type="date"]').forEach((x) => {
+    if (x.value === shownDay) x.value = today();
+  });
+  shownDay = today();
+});
+
 function renderTools() {
   const t = $('#panel-tools');
+  const drafts = readDrafts(t);
   if (!isTrainer() || !hasMap()) { t.innerHTML = ''; return; }
   const student = S.students.find((s) => s.id === S.studentId);
   const sorted = [...S.nodes].sort((a, b) => a.title.localeCompare(b.title, 'de'));
   const suggestions = [...S.nodes, ...S.template.filter((x) => !S.nodes.some((n) => sameTitle(n.title, x.title)))]
     .map((n) => n.title).sort((a, b) => a.localeCompare(b, 'it'));
   const newNode = `
-    <details class="card" id="new-node" open><summary>${inTemplate() ? 'Nuovo neurone nel modello' : 'Aggiungi una tecnica'}</summary>
+    <details class="card" id="new-node" open><summary>${inTemplate() ? 'Nuova tecnica nel modello' : 'Aggiungi una tecnica'}</summary>
       <form data-form="new-node">
         <label>Nome</label>
         <input name="title" required list="titles" autocomplete="off" placeholder="es. Armbar dalla guardia chiusa">
         <datalist id="titles">${suggestions.map((x) => `<option value="${h(x)}"></option>`).join('')}</datalist>
         <label>Tipo</label><select name="kind">${kindOptions('technik')}</select>
-        <label>Note</label><textarea name="notes" placeholder="Dettagli, a cosa fare attenzione …"></textarea>
+        <label>Note</label><textarea name="notes" placeholder="Dettagli, a cosa fare attenzione…"></textarea>
         ${videoFields()}
         ${inTemplate() ? '' : `<label>Fatta nella lezione del <span class="muted">(vuoto = nessuna lezione)</span></label>
         <input name="date" type="date" value="${S.lessonDate ?? today()}">`}
         <div class="row"><button type="submit">Aggiungi</button></div>
       </form>
     </details>`;
-  if (inTemplate()) { t.innerHTML = newNode; return; }
+  if (inTemplate()) { t.innerHTML = newNode; writeDrafts(t, drafts); linkLabels(t); return; }
   t.innerHTML = newNode + `
-    <details class="card" id="new-session"><summary>Registra lezione</summary>
+    <details class="card" id="new-session"><summary>Note e obiettivo della lezione</summary>
       <form data-form="new-session">
         <label>Data</label><input name="session_date" type="date" required value="${today()}">
         <label>Cosa abbiamo fatto?</label><textarea name="notes"></textarea>
         <label>Obiettivo per la prossima volta</label><textarea name="next_focus"></textarea>
-        <label>Neuroni allenati <span class="muted">(o toccali nella rete)</span></label>
+        <label>Tecniche allenate <span class="muted">(o toccale nella mappa)</span></label>
         <div class="checklist">${sorted.length ? sorted.map((n) =>
           `<label><input type="checkbox" name="n" value="${n.id}"><span class="dot" style="--c:${KINDS[n.kind]?.color}"></span>${h(n.title)}</label>`
-        ).join('') : '<span class="muted">Ancora nessun neurone</span>'}</div>
+        ).join('') : '<span class="muted">Ancora nessuna tecnica</span>'}</div>
         <div class="row"><button type="submit">Salva lezione</button></div>
       </form>
     </details>
@@ -584,6 +761,8 @@ function renderTools() {
         <p class="muted" style="font-size:.8rem">${h(student?.email)}</p>
       </form>
     </details>`;
+  writeDrafts(t, drafts);
+  linkLabels(t);
 }
 
 // ---------- Klicks & Formulare im Panel ----------
@@ -601,15 +780,19 @@ $('#panel').addEventListener('click', async (e) => {
     if (rows.length <= 1) b.remove();
     return;
   }
+  if (act === 'retry') { const again = S.retry; clearNet(); again?.(); return; }
   if (act === 'select-node') {
     S.sel = { type: 'node', id }; S.focusSession = null;
-    if (S.nodes.length <= BIG_NET) cy.animate({ center: { eles: cy.getElementById(id) } }, { duration: 300 });
+    $('#panel').scrollTop = 0;
   } else if (act === 'focus-session') {
     S.sel = null; S.focusSession = S.focusSession === id ? null : id;
+    $('#panel').scrollTop = 0;
   } else if (act === 'cancel-connect') {
     S.connect = null;
   } else if (act === 'delete-node') {
-    if (!confirm('Eliminare il neurone e tutti i suoi collegamenti?')) return;
+    const used = S.sessions.filter((s) => sessionNodeIds(s).includes(id)).length;
+    if (!confirm('Eliminare la tecnica con note, video e collegamenti?'
+      + (used ? ` Sparirà anche da ${used === 1 ? '1 lezione' : used + ' lezioni'}.` : ''))) return;
     await q(sb.from('nodes').delete().eq('id', id));
     S.sel = null; await loadNet({ keep: true }); return;
   } else if (act === 'delete-edge') {
@@ -630,29 +813,38 @@ $('#panel').addEventListener('input', (e) => {
   if (hit) e.target.form.elements.kind.value = hit.kind;
 });
 
+let saving = false; // immer nur ein Speichern gleichzeitig
 $('#panel').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
   const kind = f.dataset.form;
+  if (saving) { toast('Sto ancora salvando…'); return; }
+  saving = true;
+  sentFields = snapshot(f);
   const btn = $('button[type="submit"]', f);
   if (btn) btn.disabled = true;
   try {
     if (kind === 'new-node') {
       const { title, kind: type, notes, date } = formData(f);
       if (!title.trim()) return;
-      if (date !== undefined) S.lessonDate = date;
+      if (date !== undefined) S.lessonDate = date === today() ? null : date;
       await logNode({ title, kind: type, notes: notes.trim() || null }, readVideos(f), date);
     } else if (kind === 'edit-node') {
       const { title, kind: type, notes } = formData(f);
+      if (!title.trim()) { toast('Scrivi un nome.', true); return; }
       await q(sb.from('nodes').update({
         title: title.trim(), kind: type, notes: notes.trim() || null, videos: readVideos(f),
       }).eq('id', f.dataset.id));
+      sentForm = formKey(f);
       await loadNet({ keep: true }); toast('Salvato');
     } else if (kind === 'connect') {
       S.connect = { from: S.sel.id, label: formData(f).label.trim() };
+      sentForm = formKey(f);
       applyClasses(); render(); moveView();
+      $('#panel').scrollTop = 0;
     } else if (kind === 'edit-edge') {
       await q(sb.from('edges').update({ label: formData(f).label.trim() || null }).eq('id', f.dataset.id));
+      sentForm = formKey(f);
       await loadNet({ keep: true }); toast('Salvato');
     } else if (kind === 'new-session') {
       const fd = new FormData(f);
@@ -665,8 +857,11 @@ $('#panel').addEventListener('submit', async (e) => {
       await loadStudents(); toast('Salvato');
     }
   } catch (_) {
-    // Fehler wurde schon als Toast gezeigt
+    // Fehler wurde schon als Toast gezeigt. Stand der Datenbank holen, Eingaben stehen lassen
+    sentForm = null;
+    if (['new-node', 'new-session'].includes(kind)) await loadNet({ keep: true }).catch(() => {});
   } finally {
+    saving = false; sentForm = null;
     if (btn && btn.isConnected) btn.disabled = false;
   }
 });
