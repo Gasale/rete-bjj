@@ -45,7 +45,7 @@ const safeUrl = (u) => {
   catch { return null; }
 };
 function toast(msg, bad = false) {
-  if ([...document.querySelectorAll('.toast')].some((x) => x.textContent === msg)) return;
+  document.querySelectorAll('.toast').forEach((x) => x.remove());
   const t = document.createElement('div');
   t.className = 'toast' + (bad ? ' bad' : '');
   t.textContent = msg;
@@ -161,6 +161,8 @@ let loadNo = 0;
 // Alte Map sofort ausräumen, damit nichts beim falschen Schüler gespeichert wird
 function clearNet() {
   Object.assign(S, { nodes: [], edges: [], sessions: [], sel: null, connect: null, focusSession: null, loading: true, retry: null });
+  parked.clear();
+  $('#panel-dynamic').innerHTML = '';
   cy?.elements().remove();
   $('#empty').classList.add('hidden');
   $('#panel-tools').innerHTML = '';
@@ -202,7 +204,7 @@ const STYLE = [
     'background-color': '#888', width: 'data(size)', height: 'data(size)',
     'border-width': 2, 'border-color': '#0a0f1d',
     label: 'data(label)', color: '#e6ecff', 'font-size': 'data(font)', 'min-zoomed-font-size': 7,
-    'text-valign': 'bottom', 'text-margin-y': 6, 'text-wrap': 'wrap', 'text-max-width': 'data(wrap)',
+    'text-valign': 'bottom', 'text-margin-y': 6, 'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere', 'text-max-width': 'data(wrap)',
     'text-outline-color': '#0a0f1d', 'text-outline-width': 2,
     'underlay-color': '#888', 'underlay-padding': 6, 'underlay-opacity': 0.18, 'underlay-shape': 'ellipse',
     'transition-property': 'opacity, underlay-opacity, underlay-padding', 'transition-duration': '200ms',
@@ -529,6 +531,10 @@ function videoFields(videos = []) {
 
 function readVideos(f) {
   const fd = new FormData(f), labels = fd.getAll('video_label');
+  if (fd.getAll('video_url').some((u) => u.trim() && !safeUrl(u.trim()))) {
+    toast('Il link di un video non è valido: deve iniziare con https://', true);
+    throw new Error('Ungültiger Videolink');
+  }
   return fd.getAll('video_url').map((u, i) => ({ url: safeUrl(u.trim()), label: labels[i].trim() })).filter((v) => v.url);
 }
 
@@ -654,9 +660,11 @@ function render() {
         <span>${fmtDate(s.session_date)}</span><span class="muted">${countLabel(sessionNodeIds(s).length)}</span>
       </button>`).join('')}</div>`;
   }
-  const drafts = readDrafts(p).filter((d) => d.dirty);
+  // Halb fertige Bearbeitungen merken, auch wenn man zwischendurch etwas anderes antippt
+  parked.delete(sentForm);
+  readDrafts(p).forEach((d) => (d.dirty ? parked.set(d.key, d) : parked.delete(d.key)));
   p.innerHTML = html;
-  writeDrafts(p, drafts);
+  writeDrafts(p, [...parked.values()]);
   linkLabels(p);
 }
 
@@ -678,6 +686,7 @@ function kindOptions(sel) {
 }
 
 // Angefangene Eingaben über das Neuzeichnen retten (ausser im gerade abgeschickten Formular)
+const parked = new Map();
 let sentForm = null, sentFields = ''; // wer während des Speicherns weitertippt, verliert nichts
 const snapshot = (f) => JSON.stringify([...new FormData(f)]);
 const formKey = (f) => `${f.dataset.form}:${f.dataset.id || ''}`;
@@ -808,9 +817,13 @@ $('#panel').addEventListener('click', async (e) => {
 
 // Vorschlag übernommen: Typ aus der Vorlage setzen
 $('#panel').addEventListener('input', (e) => {
-  if (e.target.name !== 'title' || e.target.form?.dataset.form !== 'new-node') return;
+  const f = e.target.form;
+  if (f?.dataset.form !== 'new-node') return;
+  if (e.target.name === 'kind') { delete f.dataset.auto; return; }
+  if (e.target.name !== 'title') return;
   const hit = [...S.nodes, ...S.template].find((x) => sameTitle(x.title, e.target.value));
-  if (hit) e.target.form.elements.kind.value = hit.kind;
+  if (hit) { f.elements.kind.value = hit.kind; f.dataset.auto = '1'; }
+  else if (f.dataset.auto) { f.elements.kind.value = 'technik'; delete f.dataset.auto; }
 });
 
 let saving = false; // immer nur ein Speichern gleichzeitig
@@ -832,6 +845,10 @@ $('#panel').addEventListener('submit', async (e) => {
     } else if (kind === 'edit-node') {
       const { title, kind: type, notes } = formData(f);
       if (!title.trim()) { toast('Scrivi un nome.', true); return; }
+      const self = nodeById(f.dataset.id);
+      if (!sameTitle(title, self?.title || '') && S.nodes.some((n) => n !== self && sameTitle(n.title, title))) {
+        toast(`«${title.trim()}» c’è già in questa mappa.`, true); return;
+      }
       await q(sb.from('nodes').update({
         title: title.trim(), kind: type, notes: notes.trim() || null, videos: readVideos(f),
       }).eq('id', f.dataset.id));

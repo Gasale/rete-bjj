@@ -81,6 +81,8 @@ main { flex: 1; display: flex; min-height: 0; }
 }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: .9rem; margin-bottom: .75rem; }
+.card, .chip { overflow-wrap: anywhere; }
+.chip { max-width: 100%; text-align: left; }
 .card .kicker { font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
 .card .text { white-space: pre-wrap; }
 .videos { list-style: none; margin: .6rem 0 0; padding: 0; display: grid; gap: .35rem; }
