@@ -22,7 +22,7 @@ const S = {
   lessonDate: null,   // zuletzt gewähltes Datum beim Eintragen
   nodes: [], edges: [], sessions: [],
   sel: null,          // { type: 'node' | 'edge', id }
-  connect: null,      // { from, label }
+  connect: null,      // { from }
   focusSession: null, // Session-ID, deren Neuronen leuchten
   loading: false,     // Map wird gerade neu geladen
   retry: null,        // nach einem Ladefehler: was «Riprova» tun soll
@@ -242,17 +242,21 @@ const STYLE = [
   { selector: 'node[kind="konzept"]', style: { shape: 'diamond' } },
   { selector: 'edge', style: {
     width: 'data(w)', 'line-color': '#ffffff', 'line-opacity': 'data(dim)', 'curve-style': 'straight',
-    label: 'data(label)', 'font-size': 'data(font)', color: '#c3cede', 'text-opacity': 'data(show)', 'text-rotation': 'autorotate',
-    'text-background-color': '#05070d', 'text-background-opacity': (e) => 0.8 * e.data('show'), 'text-background-padding': 2,
     'transition-property': 'opacity, line-opacity', 'transition-duration': '200ms',
   } },
   { selector: 'node.last', style: { color: '#ffffff', 'font-weight': 'bold', 'underlay-color': '#ffffff', 'underlay-opacity': 0.4, 'underlay-padding': 8 } },
   { selector: 'edge.last', style: { 'line-opacity': 0.95 } },
   { selector: 'node.active', style: { color: '#ffffff', 'font-weight': 'bold', 'underlay-opacity': 0.5, 'underlay-padding': 10 } },
   { selector: 'edge.active', style: {
-    'line-opacity': 1, 'target-arrow-shape': 'triangle', 'target-arrow-color': '#ffffff', 'arrow-scale': 0.8, color: '#ffffff',
+    'line-opacity': 1, 'target-arrow-shape': 'triangle', 'target-arrow-color': '#ffffff', 'arrow-scale': 0.8,
   } },
   { selector: '.faded', style: { opacity: 0.16 } },
+  // angetippte Verbindung: beide Enden auch in einer vollen Karte sofort zu finden
+  { selector: 'node.pair', style: {
+    'underlay-color': 'data(color)', 'underlay-opacity': 0.75, 'underlay-padding': 'data(glow)',
+    'outline-width': 'data(ring)', 'outline-color': '#ffffff', 'outline-offset': 'data(ring)', 'text-margin-y': 'data(drop)', 'z-index': 20,
+  } },
+  { selector: 'edge.pair', style: { 'line-color': '#ffb27d', 'target-arrow-color': '#ffb27d', 'line-opacity': 1, 'arrow-scale': 1.2, 'z-index': 19 } },
   { selector: 'node.chosen', style: { 'outline-width': 2, 'outline-color': '#ffffff', 'outline-offset': 4 } },
   { selector: 'node.source', style: { 'outline-width': 3, 'outline-color': '#ffb27d', 'outline-style': 'dashed', 'outline-offset': 4 } },
 ];
@@ -273,11 +277,11 @@ function drawGraph(fit) {
   const els = [
     ...S.nodes.map((n) => ({
       group: 'nodes', position: { ...S.pos[n.id] },
-      data: { id: n.id, label: n.title, kind: n.kind, ...tint(n), size: KINDS[n.kind]?.size || 15, rim: 4, font: 14, wrap: 130, show: 1 },
+      data: { id: n.id, label: n.title, kind: n.kind, ...tint(n), size: KINDS[n.kind]?.size || 15, rim: 4, glow: 10, ring: 3, drop: 5, font: 14, wrap: 130, show: 1 },
     })),
     ...S.edges.map((e) => ({
       group: 'edges',
-      data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 11, show: 0, w: 1.3, dim: 0.5 },
+      data: { id: e.id, source: e.source_id, target: e.target_id, w: 1.3, dim: 0.5 },
     })),
   ];
   if (!cy) {
@@ -303,7 +307,7 @@ const syncSpace = () => space?.setView({ zoom: cy.zoom(), pan: cy.pan() });
 
 function applyClasses() {
   if (!cy) return;
-  cy.elements().removeClass('faded active last source chosen');
+  cy.elements().removeClass('faded active last source chosen pair');
   const inLesson = (s) => {
     const ns = cy.collection(sessionNodeIds(s).map((id) => cy.getElementById(id)));
     return ns.union(ns.edgesWith(ns));
@@ -314,7 +318,7 @@ function applyClasses() {
     focus = cy.getElementById(S.sel.id).addClass('chosen').closedNeighborhood();
   } else if (S.sel?.type === 'edge') {
     const e = cy.getElementById(S.sel.id);
-    focus = e.union(e.connectedNodes());
+    focus = e.union(e.connectedNodes()).addClass('pair');
   } else if (S.focusSession) {
     focus = inLesson(S.sessions.find((x) => x.id === S.focusSession));
   }
@@ -335,15 +339,15 @@ function rescale() {
     cy.nodes().forEach((n) => {
       const size = KINDS[n.data('kind')]?.size || 15;
       const on = n.hasClass('active') || (n.hasClass('last') && !cy.$('.active').length);
-      const font = Math.max(14, (on ? 11.5 : 10.5) / z);
-      const px = Math.max(size, size * (cy.width() < 600 && S.nodes.length <= 25 ? 0.65 : 0.42) / z);
-      n.data({ size: px, rim: px * 0.2, font, wrap: font * 9, show: on || z >= 0.72 || (!big && z >= 0.5) || n.data('kind') === 'position' ? 1 : 0 });
+      const pair = n.hasClass('pair');
+      const font = Math.max(14, (pair ? 16 : on ? 11.5 : 10.5) / z);
+      const px = pair ? Math.max(size * 1.35, 28 / z) : Math.max(size, size * (cy.width() < 600 && S.nodes.length <= 25 ? 0.65 : 0.42) / z);
+      n.data({ size: px, rim: px * 0.2, glow: px * 0.5, ring: 3 / z, drop: 5 + 6 / z, font, wrap: font * 9, show: on || z >= 0.72 || (!big && z >= 0.5) || n.data('kind') === 'position' ? 1 : 0 });
     });
     declutter(z);
     cy.edges().forEach((e) => {
       const on = e.hasClass('active'), last = e.hasClass('last');
-      e.data({ w: (on || last ? 2.4 : 1.2) / Math.min(1, z) * Math.min(1, Math.max(0.5, z)), dim: big ? 0.22 : 0.5,
-        font: Math.max(11, 9.5 / z), show: on && (z >= 0.45 || S.sel?.type === 'edge') ? 1 : 0 });
+      e.data({ w: (e.hasClass('pair') ? 5 : on || last ? 2.4 : 1.2) / Math.min(1, z) * Math.min(1, Math.max(0.5, z)), dim: big ? 0.22 : 0.5 });
     });
   });
 }
@@ -352,7 +356,7 @@ function rescale() {
 function declutter(z) {
   const box = (x, y, w, h) => ({ x1: x - w / 2, x2: x + w / 2, y1: y, y2: y + h });
   const taken = [];
-  const rank = (n) => (n.hasClass('chosen') ? 0 : n.hasClass('active') ? 1 : n.hasClass('last') ? 2 : n.data('kind') === 'position' ? 3 : 4);
+  const rank = (n) => (n.hasClass('chosen') || n.hasClass('pair') ? 0 : n.hasClass('active') ? 1 : n.hasClass('last') ? 2 : n.data('kind') === 'position' ? 3 : 4);
   cy.nodes().filter((n) => n.data('show') === 1).sort((a, b) => rank(a) - rank(b)).forEach((n) => {
     const { font, wrap, size, label } = n.data(), { x, y } = n.position();
     const w = label.length * font * 0.55, b = box(x, y + size / 2 + 4, Math.min(w, wrap), Math.ceil(w / wrap) * font * 1.15);
@@ -494,9 +498,9 @@ function bindGraph() {
   cy.on('tap', 'node', async (e) => {
     const id = e.target.id();
     if (S.connect) {
-      const { from, label } = S.connect;
+      const { from } = S.connect;
       S.connect = null;
-      if (from !== id) await addEdge(from, id, label)
+      if (from !== id) await addEdge(from, id)
         .catch(() => loadNet({ keep: true })).catch(() => { applyClasses(); render(); });
       else { applyClasses(); render(); }
       return;
@@ -517,6 +521,12 @@ function bindGraph() {
     S.focusSession = null; S.connect = null;
     applyClasses(); render();
     $('#panel').scrollTop = 0;
+    // Liegen die beiden Enden zu eng beieinander, heranfahren, damit man sie auseinanderhält
+    const a = e.target.source().renderedPosition(), b = e.target.target().renderedPosition();
+    if (Math.hypot(a.x - b.x, a.y - b.y) < 110) {
+      const v = viewFor(e.target.connectedNodes(), 1.1);
+      cy.stop().animate({ zoom: v.zoom, pan: v.pan }, { duration: 350 });
+    }
   });
   cy.on('tap', (e) => {
     if (e.target !== cy) return;
@@ -611,13 +621,13 @@ async function logNode({ title, kind, notes }, videos, date) {
   toast(old ? `«${old.title}» era già nella mappa: aggiornata` : `«${title.trim()}» aggiunta`);
 }
 
-async function addEdge(from, to, label) {
+async function addEdge(from, to) {
   const exists = S.edges.some((e) =>
     (e.source_id === from && e.target_id === to) || (e.source_id === to && e.target_id === from));
   if (exists) { toast('Questo collegamento esiste già.', true); applyClasses(); render(); return; }
   const owner = ownerId();
   const edge = await q(sb.from('edges')
-    .insert({ student_id: ownerId(), source_id: from, target_id: to, label: label || null }).select().single());
+    .insert({ student_id: ownerId(), source_id: from, target_id: to }).select().single());
   if (ownerId() !== owner) { toast('Collegato'); return; }
   S.sel = { type: 'edge', id: edge.id };
   await loadNet({ keep: true });
@@ -713,7 +723,7 @@ function nodeBlock(n) {
     ${links.length ? `<div class="kicker" style="margin-top:.6rem">Collegato a</div><div class="chips">${links.map((e) => {
       const other = e.source_id === n.id ? e.target_id : e.source_id;
       const arrow = e.source_id === n.id ? '→' : '←';
-      return chipNode(other, e.label ? ` <i>${arrow} ${h(e.label)}</i>` : ` <i>${arrow}</i>`);
+      return chipNode(other, ` <i>${arrow}</i>`);
     }).join('')}</div>` : ''}
     ${practiced.length ? `<div class="kicker" style="margin-top:.6rem">Allenata il</div><div class="chips">${practiced.map((s) =>
       `<button class="chip" data-act="focus-session" data-id="${s.id}">${fmtDate(s.session_date)}</button>`).join('')}</div>` : ''}
@@ -721,8 +731,6 @@ function nodeBlock(n) {
   if (isTrainer()) {
     html += `<form class="card" data-form="connect" data-id="${n.id}">
       <h3>Collega</h3>
-      <label>Etichetta (facoltativa)</label>
-      <input name="label" placeholder="es. porta a, contrattacco, setup">
       <div class="row"><button type="submit">Scegli la tecnica da collegare</button></div>
     </form>
     <details class="card"><summary>Modifica</summary>
@@ -743,20 +751,11 @@ function nodeBlock(n) {
 
 function edgeBlock(e) {
   const a = nodeById(e.source_id), b = nodeById(e.target_id);
-  let html = `<div class="card">
+  return `<div class="card">
     <div class="kicker">Collegamento</div>
-    <div class="chips">${chipNode(a?.id)}<span class="muted">→ ${h(e.label || '')}</span>${chipNode(b?.id)}</div>
+    <div class="chips">${chipNode(a?.id)}<span class="muted">→</span>${chipNode(b?.id)}</div>
+    ${isTrainer() ? `<div class="row"><button type="button" class="danger sm" data-act="delete-edge" data-id="${e.id}">Elimina collegamento</button></div>` : ''}
   </div>`;
-  if (isTrainer()) {
-    html += `<form class="card" data-form="edit-edge" data-id="${e.id}">
-      <label>Etichetta</label><input name="label" value="${h(e.label)}">
-      <div class="row">
-        <button type="submit">Salva</button>
-        <button type="button" class="danger" data-act="delete-edge" data-id="${e.id}">Elimina collegamento</button>
-      </div>
-    </form>`;
-  }
-  return html;
 }
 
 function render() {
@@ -1000,14 +999,10 @@ $('#panel').addEventListener('submit', async (e) => {
       sentForm = formKey(f);
       await loadNet({ keep: true }); moveView(); toast('Salvato');
     } else if (kind === 'connect') {
-      S.connect = { from: S.sel.id, label: formData(f).label.trim() };
+      S.connect = { from: S.sel.id };
       sentForm = formKey(f);
       applyClasses(); render(); moveView();
       $('#panel').scrollTop = 0;
-    } else if (kind === 'edit-edge') {
-      await q(sb.from('edges').update({ label: formData(f).label.trim() || null }).eq('id', f.dataset.id));
-      sentForm = formKey(f);
-      await loadNet({ keep: true }); toast('Salvato');
     } else if (kind === 'new-session') {
       const fd = new FormData(f);
       const nodeIds = fd.getAll('n');
