@@ -1,10 +1,9 @@
-// Weltraum-Hintergrund: Sterne, Gasnebel, Sonne, Umlaufbahnen und Planeten.
+// Weltraum-Hintergrund: Sterne und Gasnebel hinter den Einträgen.
 // Liegt hinter dem durchsichtigen Cytoscape-Netz. Gezeichnet wird nur bei Änderungen, ohne Filter und ohne Dauerschleife.
 (() => {
   const BG = '#05070d', CLOUD = 320, TAU = Math.PI * 2;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const rng = (seed) => { let s = seed % 2147483647 || 1; return () => (s = (s * 16807) % 2147483647) / 2147483647; };
-  const hash = (t) => [...String(t)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 2147483629, 7) + 1;
   const sheet = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 
   // Weiches Rauschen auf einem 64er-Gitter, das sich nahtlos wiederholt
@@ -54,8 +53,8 @@
     cv.setAttribute('aria-hidden', 'true');
     cv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none';
     el.append(cv);
-    const clouds = new Map();
-    let w = 0, h = 0, dpr = 1, stars = null, map = null, view = { zoom: 1, pan: { x: 0, y: 0 } }, due = 0, family = 'sans-serif';
+    const images = new Map();
+    let w = 0, h = 0, dpr = 1, stars = null, map = null, spot = null, view = { zoom: 1, pan: { x: 0, y: 0 } }, due = 0;
 
     function makeStars() {
       stars = sheet(cv.width, cv.height);
@@ -71,55 +70,6 @@
       }
     }
 
-    const circle = (x, y, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); };
-    const line = (color, alpha, width = 1) => { ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke(); };
-
-    function drawSun(x, y, r) {
-      let g = ctx.createRadialGradient(x, y, 0, x, y, r * 3.8);
-      g.addColorStop(0, 'rgba(255,176,103,.6)'); g.addColorStop(0.4, 'rgba(255,138,76,.2)'); g.addColorStop(1, 'rgba(255,138,76,0)');
-      ctx.globalAlpha = 1; ctx.fillStyle = g; circle(x, y, r * 3.8); ctx.fill();
-      g = ctx.createRadialGradient(x - r * 0.16, y - r * 0.2, 0, x, y, r);
-      g.addColorStop(0, '#fffaf0'); g.addColorStop(0.5, '#ffd08a'); g.addColorStop(1, '#f0702c');
-      ctx.fillStyle = g; circle(x, y, r); ctx.fill();
-    }
-
-    function drawPlanet(p, x, y, r, z) {
-      const a = p.area, dim = p.count ? 1 : 0.45;
-      const orbit = (p.rings || []).filter((q) => q > 0);
-      orbit.forEach((q) => { circle(x, y, q * z); line(a.ink, p.count ? 0.34 : 0.14); });
-      // Deckender Grund, damit Umlaufbahnen nicht durchscheinen
-      ctx.globalAlpha = 1; ctx.fillStyle = BG; circle(x, y, r); ctx.fill();
-      ctx.save();
-      circle(x, y, r); ctx.clip();
-      ctx.globalAlpha = dim; ctx.fillStyle = `rgb(${a.rgb})`; ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
-      [-0.6, -0.2, 0.3, 0.7].forEach((t, i) => {
-        const by = y + r * (t + (p.seed % 5) * 0.03);
-        ctx.beginPath(); ctx.moveTo(x - r * 1.1, by); ctx.quadraticCurveTo(x, by + r * (i % 2 ? 0.34 : 0.2), x + r * 1.1, by);
-        line(a.ink, 0.28 * dim, r * 0.14);
-      });
-      const g = ctx.createRadialGradient(x - r * 0.4, y - r * 0.44, r * 0.3, x - r * 0.4, y - r * 0.44, r * 1.75);
-      g.addColorStop(0, 'rgba(5,7,13,0)'); g.addColorStop(1, 'rgba(5,7,13,.86)');
-      ctx.globalAlpha = 1; ctx.fillStyle = g; ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
-      ctx.restore();
-      if (p.ringed) { // hinter dem Planeten offen, vorne unter dem Namen durch
-        ctx.beginPath(); ctx.moveTo(x - r * 0.98, y - r * 0.2);
-        ctx.bezierCurveTo(x - r * 2, y - r * 0.05, x - r * 1.86, y + r * 0.57, x, y + r * 0.57);
-        ctx.bezierCurveTo(x + r * 1.86, y + r * 0.57, x + r * 2, y - r * 0.05, x + r * 0.98, y - r * 0.2);
-        line(a.ink, 0.8 * dim, Math.max(1, r * 0.08));
-      }
-    }
-
-    function drawName(p, x, y, r) {
-      const size = clamp(r * 0.36, 11, 18);
-      ctx.font = `600 ${size}px ${family}`;
-      const below = ctx.measureText(p.area.label).width > r * 1.9;
-      const ty = below ? y + r + size * 0.85 : y;
-      ctx.globalAlpha = p.count ? 1 : 0.75;
-      ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(3, size * 0.24); ctx.strokeStyle = 'rgba(5,7,13,.8)';
-      ctx.strokeText(p.area.label, x, ty);
-      ctx.fillStyle = '#ffffff'; ctx.fillText(p.area.label, x, ty);
-    }
-
     function draw() {
       due = 0;
       if (!w || !h) return;
@@ -131,24 +81,22 @@
       const z = view.zoom, sx = (x) => x * z + view.pan.x, sy = (y) => y * z + view.pan.y;
       const seen = (x, y, r) => x + r > 0 && y + r > 0 && x - r < w && y - r < h;
       ctx.globalCompositeOperation = 'lighter'; // Wolken mischen ihr Licht
-      map.planets.forEach((p) => {
-        const x = sx(p.x), y = sy(p.y), r = p.gas * z;
+      map.forEach((c) => {
+        const x = sx(c.x), y = sy(c.y), r = c.r * z;
         if (!seen(x, y, r)) return;
-        ctx.globalAlpha = p.count ? 0.8 : 0.3;
-        ctx.drawImage(p.cloud, x - r, y - r, 2 * r, 2 * r);
+        ctx.save();
+        ctx.globalAlpha = c.alpha;
+        ctx.translate(x, y); ctx.rotate(c.turn);
+        ctx.drawImage(c.image, -r, -r, 2 * r, 2 * r);
+        ctx.restore();
       });
       ctx.globalCompositeOperation = 'source-over';
-      const s = map.sun;
-      if (s) {
-        const x = sx(s.x), y = sy(s.y);
-        map.orbits.forEach((r) => { circle(x, y, r * z); line('#ffffff', 0.16); });
-        if (seen(x, y, s.r * z * 3.8)) drawSun(x, y, s.r * z);
+      if (spot) { // gewählte Stelle für den nächsten Eintrag
+        const x = sx(spot.x), y = sy(spot.y);
+        ctx.globalAlpha = 1; ctx.strokeStyle = '#ffb27d'; ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.arc(x, y, 17, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+        ctx.beginPath(); ctx.moveTo(x - 6, y); ctx.lineTo(x + 6, y); ctx.moveTo(x, y - 6); ctx.lineTo(x, y + 6); ctx.stroke();
       }
-      const near = map.planets.filter((p) => seen(sx(p.x), sy(p.y), Math.max(p.R || 0, p.r * 2) * z + 40));
-      near.forEach((p) => drawPlanet(p, sx(p.x), sy(p.y), p.r * z, z));
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      near.forEach((p) => drawName(p, sx(p.x), sy(p.y), p.r * z));
-      ctx.globalAlpha = 1;
     }
     const redraw = () => { due ||= requestAnimationFrame(draw); };
 
@@ -159,30 +107,23 @@
         w = nw; h = nh; dpr = nd;
         cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
         makeStars();
-        family = getComputedStyle(el).fontFamily || family;
         draw(); // sofort, sonst blitzt die geleerte Fläche auf
       }
     }
 
-    function setMap(layout, areas) {
-      const find = (id) => (Array.isArray(areas) ? areas.find((a) => a.id === id) : areas?.[id])
-        || { label: '', rgb: '90,100,120', hot: '190,200,215', ink: '#dfe7f1' };
-      const planets = (layout?.planets || []).map((p) => {
-        const area = find(p.id), key = [p.id, area.rgb, area.hot].join('|');
-        if (!clouds.has(key)) clouds.set(key, makeCloud(hash(p.id), area.rgb, area.hot));
-        return { ...p, area, seed: hash(p.id), cloud: clouds.get(key), ringed: /^passa/i.test(area.label), gas: Math.max((p.R || 0) * 2.1, p.r * 5) };
+    // clouds: [{ x, y, r, alpha, turn, color }], color zeigt in die Palette
+    function setMap(list, palette) {
+      map = list.map((c) => {
+        if (!images.has(c.color)) images.set(c.color, makeCloud(101 + c.color * 977, palette[c.color].rgb, palette[c.color].hot));
+        return { ...c, image: images.get(c.color) };
       });
-      const sun = layout?.sun || null, orbits = [];
-      if (sun) planets.map((p) => Math.hypot(p.x - sun.x, p.y - sun.y)).sort((a, b) => a - b)
-        .forEach((r) => { if (r > sun.r && !(r - orbits.at(-1) < r * 0.04)) orbits.push(r); });
-      map = { sun, planets, orbits };
       redraw();
     }
+    function setSpot(p) { spot = p; redraw(); }
 
     function setView(v) { view = { zoom: v.zoom, pan: { x: v.pan.x, y: v.pan.y } }; redraw(); }
 
     resize();
-    document.fonts?.ready?.then(() => { if (w) redraw(); });
-    return { setMap, setView, resize };
+    return { setMap, setSpot, setView, resize };
   };
 })();

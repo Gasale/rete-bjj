@@ -272,3 +272,12 @@ details.card[open] > summary::before { content: "– "; }
   #map-switch button { padding: 0 .8rem; }
   #student-select { order: 3; flex: 1 1 110px; min-width: 0; }
 }
+
+/* Ganze Karte zeigen, Hinweis zur gewählten Stelle, Rückgängig im Hinweis */
+#fit { position: absolute; z-index: 2; top: 76px; right: calc(var(--panel-w) + var(--gap) + 12px); background: var(--glass); }
+#spot-note { margin: 0 0 .6rem; font-size: .9rem; }
+.toast button { margin-left: .8rem; }
+@media (max-width: 800px), (max-width: 950px) and (max-height: 500px) and (orientation: landscape) {
+  #fit { top: 8px; right: 8px; width: 44px; height: 44px; padding: 0; font-size: 0; }
+  #fit::after { content: "⤢"; font-size: 1.3rem; }
+}

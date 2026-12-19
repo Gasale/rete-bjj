@@ -4,9 +4,9 @@ const linkError = /error_code=|error=/.test(location.hash + location.search);
 if (linkError) history.replaceState(null, '', location.pathname);
 const sb = supabase.createClient(window.BJJ_CONFIG.url, window.BJJ_CONFIG.key);
 
-const AREAS = window.BJJ_AREAS; // Planeten (areas.js)
+const P = window.BJJ_place; // Farben, freie Plätze, Nebel (place.js)
 const KINDS = {
-  position:  { label: 'Posizione', size: 26 },
+  position:  { label: 'Posizione', size: 34 },
   uebergang: { label: 'Transizione', size: 20 },
   technik:   { label: 'Tecnica', size: 15 },
   konzept:   { label: 'Concetto', size: 18 },
@@ -16,8 +16,9 @@ const S = {
   me: null, students: [], studentId: null,
   map: 'student',     // 'student' | 'template'
   template: [],       // Neuronen der Vorlage, für Vorschläge
-  hasArea: false,     // gibt es die Spalte nodes.area (Planet von Hand wählen)?
-  layout: null,       // Planeten und Monde in Weltkoordinaten (layout.js)
+  pos: {},            // Plätze auf der Karte, vom Trainer frei gewählt
+  colors: new Map(),  // Farbe je Eintrag, ergibt sich aus den Positionen
+  spot: null,         // angetippte leere Stelle für den nächsten Eintrag
   lessonDate: null,   // zuletzt gewähltes Datum beim Eintragen
   nodes: [], edges: [], sessions: [],
   sel: null,          // { type: 'node' | 'edge', id }
@@ -38,12 +39,7 @@ const ownerId = () => (inTemplate() ? null : S.studentId);
 const hasMap = () => inTemplate() || !!S.studentId;
 const sameTitle = (a, b) => a.trim().toLocaleLowerCase('it') === b.trim().toLocaleLowerCase('it');
 const nodeById = (id) => S.nodes.find((n) => n.id === id);
-let areaCache = new Map();
-function areaOf(n) {
-  if (!areaCache.has(n.id)) areaCache.set(n.id, window.BJJ_guessArea(n, S.nodes, S.edges));
-  return areaCache.get(n.id);
-}
-const colorOf = (n) => `rgb(${AREAS[areaOf(n)].hot})`;
+const colorOf = (n) => `rgb(${P.COLORS[S.colors.get(n.id) ?? 0].hot})`;
 const dot = (n) => `<span class="dot k-${n.kind}" style="--c:${colorOf(n)}"></span>`;
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD
 const fmtDate = (d) => new Date(d + 'T00:00:00').toLocaleDateString('it-IT',
@@ -54,14 +50,20 @@ const safeUrl = (u) => {
   try { const x = new URL(u); return ['http:', 'https:'].includes(x.protocol) ? x.href : null; }
   catch { return null; }
 };
-function toast(msg, bad = false) {
+function toast(msg, bad = false, action = null) {
   document.querySelectorAll('.toast').forEach((x) => x.remove());
   const t = document.createElement('div');
   t.className = 'toast' + (bad ? ' bad' : '');
   t.textContent = msg;
   t.setAttribute('role', bad ? 'alert' : 'status');
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'ghost sm'; b.textContent = action.label;
+    b.addEventListener('click', () => { t.remove(); action.run(); });
+    t.append(b);
+  }
   document.body.append(t);
-  setTimeout(() => t.remove(), bad ? 7000 : 3500);
+  setTimeout(() => t.remove(), bad || action ? 7000 : 3500);
 }
 const errText = (e) => (/fetch|network|load failed/i.test(e.message || '')
   ? 'Connessione assente. Controlla internet e riprova.' : (console.error(e), 'Qualcosa è andato storto. Riprova.'));
@@ -127,7 +129,6 @@ async function start(session) {
 
 async function loadTemplate() {
   S.template = await q(sb.from('nodes').select('*').is('student_id', null).order('title'));
-  if (S.template.some((n) => 'area' in n)) S.hasArea = true;
 }
 
 function renderSwitch() {
@@ -177,7 +178,8 @@ let loadNo = 0;
 // Alte Map sofort ausräumen, damit nichts beim falschen Schüler gespeichert wird
 function clearNet() {
   Object.assign(S, { nodes: [], edges: [], sessions: [], sel: null, connect: null, focusSession: null, loading: true, retry: null });
-  areaCache = new Map();
+  Object.assign(S, { pos: {}, colors: new Map() });
+  setSpot(null);
   stopReplay();
   parked.clear();
   $('#panel-dynamic').innerHTML = '';
@@ -210,12 +212,14 @@ async function loadNet({ keep = false } = {}) {
   }
   if (no !== loadNo) return; // inzwischen wurde eine andere Map gewählt
   Object.assign(S, { nodes, edges, sessions, loading: false, retry: null });
-  areaCache = new Map();
-  if (nodes.some((n) => 'area' in n)) S.hasArea = true;
   if (S.focusSession && !sessions.some((x) => x.id === S.focusSession)) S.focusSession = null;
   if (S.sel?.type === 'node' && !nodeById(S.sel.id)) S.sel = null;
   if (S.sel?.type === 'edge' && !S.edges.some((e) => e.id === S.sel.id)) S.sel = null;
+  const { pos, missing } = P.place(nodes, edges);
+  S.pos = pos;
   drawGraph(fresh);
+  // Einträge ohne Platz bekommen einen festen, sonst würden sie bei jeder Änderung springen
+  if (isTrainer() && missing.length) savePlaces(missing).catch(() => {});
   render();
   renderTools();
 }
@@ -253,39 +257,46 @@ const STYLE = [
   { selector: 'node.source', style: { 'outline-width': 3, 'outline-color': '#ffb27d', 'outline-style': 'dashed', 'outline-offset': 4 } },
 ];
 
+// Farben und Nebel aus den Einträgen und ihren Plätzen ableiten
+function paint() {
+  S.colors = P.colors(S.nodes, S.edges, S.pos);
+  space.setMap(P.clouds(S.nodes, S.pos, S.colors), P.COLORS);
+}
+const tint = (n) => {
+  const { hot } = P.COLORS[S.colors.get(n.id)];
+  return { color: `rgb(${hot})`, shine: `#ffffff rgb(${hot}) rgb(${hot.split(',').map((x) => Math.round(x * 0.55)).join(',')})` };
+};
+
 function drawGraph(fit) {
-  const L = S.layout = window.BJJ_layout(S.nodes, S.edges, areaOf);
+  space ||= window.BJJ_space($('#space'));
+  paint();
   const els = [
-    ...S.nodes.map((n) => {
-      const hot = AREAS[areaOf(n)].hot;
-      return {
-        group: 'nodes', position: { ...L.pos[n.id] },
-        data: { id: n.id, label: n.title, kind: n.kind, color: `rgb(${hot})`, shine: `#ffffff rgb(${hot}) rgb(${hot.split(',').map((x) => Math.round(x * 0.55)).join(',')})`,
-          size: KINDS[n.kind]?.size || 15, rim: 4, font: 14, wrap: 130, show: 1 },
-      };
-    }),
+    ...S.nodes.map((n) => ({
+      group: 'nodes', position: { ...S.pos[n.id] },
+      data: { id: n.id, label: n.title, kind: n.kind, ...tint(n), size: KINDS[n.kind]?.size || 15, rim: 4, font: 14, wrap: 130, show: 1 },
+    })),
     ...S.edges.map((e) => ({
       group: 'edges',
       data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 11, show: 0, w: 1.3, dim: 0.5 },
     })),
   ];
   if (!cy) {
-    space = window.BJJ_space($('#space'));
-    cy = cytoscape({ container: $('#graph'), style: STYLE, minZoom: 0.06, maxZoom: 3, wheelSensitivity: 0.3, autoungrabify: true, boxSelectionEnabled: false });
+    cy = cytoscape({ container: $('#graph'), style: STYLE, minZoom: 0.06, maxZoom: 3, wheelSensitivity: 0.3, autoungrabify: !isTrainer(), boxSelectionEnabled: false });
     bindGraph();
   }
   cy.stop();
   const view = { zoom: cy.zoom(), pan: { ...cy.pan() } };
   cy.elements().remove();
   cy.add(els);
-  space.setMap(L, AREAS);
   renderTimeline();
   cy.viewport(fit ? homeView() : view);
   syncSpace();
   $('#empty').innerHTML = inTemplate()
-    ? 'Il modello è ancora vuoto.<br><span class="muted">Aggiungi la prima tecnica.</span>'
+    ? 'Il modello è ancora vuoto.<br><span class="muted">Tocca un punto qualsiasi per aggiungere la prima posizione.</span>'
+    : isTrainer() ? 'La mappa è ancora vuota.<br><span class="muted">Tocca un punto qualsiasi per aggiungere la prima posizione.</span>'
     : 'La mappa è ancora vuota.<br><span class="muted">Qui compaiono le tecniche fatte a lezione.</span>';
   $('#empty').classList.toggle('hidden', S.nodes.length > 0 || !hasMap());
+  $('#fit').classList.toggle('hidden', !S.nodes.length);
   applyClasses();
 }
 const syncSpace = () => space?.setView({ zoom: cy.zoom(), pan: cy.pan() });
@@ -326,7 +337,7 @@ function rescale() {
       const on = n.hasClass('active') || (n.hasClass('last') && !cy.$('.active').length);
       const font = Math.max(14, (on ? 11.5 : 10.5) / z);
       const px = Math.max(size, size * (cy.width() < 600 && S.nodes.length <= 25 ? 0.65 : 0.42) / z);
-      n.data({ size: px, rim: px * 0.2, font, wrap: font * 9, show: on || z >= 0.72 || (!big && z >= 0.5) ? 1 : 0 });
+      n.data({ size: px, rim: px * 0.2, font, wrap: font * 9, show: on || z >= 0.72 || (!big && z >= 0.5) || n.data('kind') === 'position' ? 1 : 0 });
     });
     declutter(z);
     cy.edges().forEach((e) => {
@@ -340,8 +351,8 @@ function rescale() {
 // Namen, die sich herausgezoomt überdecken würden, ausblenden (im Panel stehen sie ohnehin)
 function declutter(z) {
   const box = (x, y, w, h) => ({ x1: x - w / 2, x2: x + w / 2, y1: y, y2: y + h });
-  const taken = z < 0.6 ? S.layout.planets.map((p) => box(p.x, p.y + p.r * 0.5, 62 / z, p.r * 0.5 + 16 / z)) : [];
-  const rank = (n) => (n.hasClass('chosen') ? 0 : n.hasClass('active') ? 1 : n.hasClass('last') ? 2 : 3);
+  const taken = [];
+  const rank = (n) => (n.hasClass('chosen') ? 0 : n.hasClass('active') ? 1 : n.hasClass('last') ? 2 : n.data('kind') === 'position' ? 3 : 4);
   cy.nodes().filter((n) => n.data('show') === 1).sort((a, b) => rank(a) - rank(b)).forEach((n) => {
     const { font, wrap, size, label } = n.data(), { x, y } = n.position();
     const w = label.length * font * 0.55, b = box(x, y + size / 2 + 4, Math.min(w, wrap), Math.ceil(w / wrap) * font * 1.15);
@@ -367,13 +378,49 @@ function viewForBox(bb, maxZoom) {
   return { zoom, pan: { x: w / 2 - zoom * (bb.x1 + bb.w / 2), y: top + h / 2 - zoom * (bb.y1 + bb.h / 2) } };
 }
 const viewFor = (eles, maxZoom) => viewForBox(eles.boundingBox({ includeLabels: false, includeUnderlays: false }), maxZoom);
-// Startansicht: das ganze System; auf schmalen Bildschirmen nur Planeten mit Monden, damit man etwas lesen kann
+// Startansicht: alles, was auf der Karte liegt, mit etwas Rand für die Namen
 function homeView() {
-  const all = S.layout.planets, used = all.filter((p) => p.count);
-  const ps = cy.width() < 600 && used.length ? used : all;
-  const x1 = Math.min(...ps.map((p) => p.x - p.R)), y1 = Math.min(...ps.map((p) => p.y - p.R));
-  const x2 = Math.max(...ps.map((p) => p.x + p.R)), y2 = Math.max(...ps.map((p) => p.y + p.R));
-  return viewForBox({ x1, y1, w: x2 - x1, h: y2 - y1 }, 1.2);
+  const ps = Object.values(S.pos);
+  if (!ps.length) return viewForBox({ x1: -300, y1: -200, w: 600, h: 400 }, 1);
+  const x1 = Math.min(...ps.map((p) => p.x)) - 70, y1 = Math.min(...ps.map((p) => p.y)) - 40;
+  const x2 = Math.max(...ps.map((p) => p.x)) + 70, y2 = Math.max(...ps.map((p) => p.y)) + 70;
+  return viewForBox({ x1, y1, w: x2 - x1, h: y2 - y1 }, 1.1);
+}
+const goHome = () => { const v = homeView(); cy.stop().animate({ zoom: v.zoom, pan: v.pan }, { duration: 350 }); };
+$('#graph-wrap').insertAdjacentHTML('beforeend', '<button type="button" id="fit" class="ghost sm hidden" aria-label="Tutta la mappa">Tutta la mappa</button>');
+$('#fit').addEventListener('click', () => { if (cy) goHome(); });
+
+// ---------- Frei platzieren (nur Trainer) ----------
+function setSpot(p) {
+  S.spot = p;
+  space?.setSpot(p);
+  const note = $('#spot-note');
+  if (note) note.textContent = spotText();
+}
+const spotText = () => (S.spot ? 'Va nel punto scelto sulla mappa.'
+  : 'Tocca un punto vuoto della mappa per scegliere dove metterla. Poi puoi sempre trascinarla.');
+
+async function savePlaces(ids) {
+  const jobs = ids.map((id) => [id, S.pos[id]]);
+  jobs.forEach(([id, p]) => { const n = nodeById(id); if (n) Object.assign(n, { pos_x: p.x, pos_y: p.y }); });
+  for (let i = 0; i < jobs.length; i += 8) {
+    await Promise.all(jobs.slice(i, i + 8).map(([id, p]) => q(sb.from('nodes').update({ pos_x: p.x, pos_y: p.y }).eq('id', id))));
+  }
+}
+async function moveNode(id, to, undoable = true) {
+  const from = S.pos[id];
+  const put = (p) => {
+    if (!S.pos[id]) return; // inzwischen eine andere Karte
+    S.pos[id] = p;
+    const el = cy.getElementById(id);
+    el.position({ ...p });
+    paint();
+    cy.batch(() => S.nodes.forEach((n) => cy.getElementById(n.id).data(tint(n))));
+    rescale();
+  };
+  put(to);
+  try { await savePlaces([id]); } catch (_) { put(from); const n = nodeById(id); if (n) Object.assign(n, { pos_x: from.x, pos_y: from.y }); return; }
+  if (undoable) toast('Spostata', false, { label: 'Annulla', run: () => { if (S.pos[id]) moveNode(id, from, false); } });
 }
 
 // Zur Auswahl fahren, ohne Auswahl (oder beim Verbinden) alles zeigen
@@ -473,8 +520,19 @@ function bindGraph() {
   });
   cy.on('tap', (e) => {
     if (e.target !== cy) return;
+    const pick = isTrainer() && hasMap() && !S.loading && !S.connect && !$('#new-session')?.open;
     S.sel = null; S.focusSession = null; S.connect = null;
-    applyClasses(); render(); moveView();
+    applyClasses(); render();
+    if (!pick) { if (!isTrainer()) moveView(); return; }
+    setSpot({ x: Math.round(e.position.x), y: Math.round(e.position.y) });
+    const d = $('#new-node');
+    d.open = true;
+    d.scrollIntoView({ block: 'start' });
+    if (matchMedia('(pointer: fine)').matches) $('[name="title"]', d).focus({ preventScroll: true });
+  });
+  cy.on('dragfree', 'node', (e) => {
+    const { x, y } = e.target.position();
+    moveNode(e.target.id(), { x: Math.round(x), y: Math.round(y) });
   });
   cy.on('zoom', rescale);
   cy.on('viewport resize', syncSpace);
@@ -495,9 +553,8 @@ function renderLegend() {
 }
 
 // ---------- Schreiben (nur Trainer) ----------
-async function addNode(fields) {
-  // Den Platz am Himmel rechnet layout.js aus, gespeichert wird er nicht
-  const node = await q(sb.from('nodes').insert({ ...fields, student_id: ownerId() }).select().single());
+async function addNode(fields, at) {
+  const node = await q(sb.from('nodes').insert({ ...fields, student_id: ownerId(), pos_x: at.x, pos_y: at.y }).select().single());
   S.sel = { type: 'node', id: node.id };
   return node;
 }
@@ -506,9 +563,12 @@ async function addNode(fields) {
 const joinText = (a, b) => (a && b ? (`\n${a}\n`.includes(`\n${b}\n`) ? a : a + '\n' + b) : a || b || null);
 
 // Technik eintragen: neu anlegen oder die vorhandene ergänzen, auf Wunsch gleich in die Lektion des Tages
-async function logNode({ title, kind, notes, area }, videos, date) {
+async function logNode({ title, kind, notes }, videos, date) {
   // Schüler und Lektionen vor dem ersten Warten festhalten: die Auswahl kann inzwischen wechseln
   const owner = ownerId();
+  // Ohne gewählte Stelle: neben das gerade Ausgewählte, sonst in die Mitte der Karte
+  const taken = Object.values(S.pos);
+  const at = S.spot || P.freeSpot(taken, (S.sel?.type === 'node' && S.pos[S.sel.id]) || P.middle(taken));
   const lesson = date ? await findLesson(owner, date) : null;
   let old = S.nodes.find((n) => sameTitle(n.title, title));
   if (!old) { // vielleicht bei einem abgebrochenen Versuch schon gespeichert
@@ -520,14 +580,14 @@ async function logNode({ title, kind, notes, area }, videos, date) {
   if (old) {
     const merged = [...videosOf(old), ...videos.filter((v) => !videosOf(old).some((x) => x.url === v.url))];
     if (merged.length > MAX_VIDEOS) { toast(`Massimo ${MAX_VIDEOS} video per tecnica.`, true); return; }
-    if (notes || videos.length || area) {
+    if (notes || videos.length) {
       await q(sb.from('nodes').update({
-        notes: joinText(old.notes, notes), videos: merged, ...(area ? { area } : {}),
+        notes: joinText(old.notes, notes), videos: merged,
       }).eq('id', id));
     }
     S.sel = { type: 'node', id };
   } else {
-    id = (await addNode({ title: title.trim(), kind, notes, videos, ...(area ? { area } : {}) })).id;
+    id = (await addNode({ title: title.trim(), kind, notes, videos }, at)).id;
   }
   if (date) {
     const s = lesson
@@ -538,12 +598,16 @@ async function logNode({ title, kind, notes, area }, videos, date) {
   }
   if (ownerId() !== owner) { toast('Salvato'); return; }
   S.focusSession = null; S.sel = null; sentForm = 'new-node:';
+  setSpot(null);
   await loadNet({ keep: true });
   // Formular im Blick behalten: meistens folgt gleich die nächste Technik
   $('#new-node')?.scrollIntoView({ block: 'start' });
   if (matchMedia('(pointer: fine)').matches) $('#new-node [name="title"]')?.focus();
   const here = cy.getElementById(id);
-  if (here.length) cy.stop().animate(homeView(), { duration: 300 });
+  if (here.length) {
+    const p = here.renderedPosition();
+    if (p.x < 20 || p.y < topInset() + 20 || p.x > cy.width() - 20 || p.y > cy.height() - bottomInset() - 20) goHome();
+  }
   toast(old ? `«${old.title}» era già nella mappa: aggiornata` : `«${title.trim()}» aggiunta`);
 }
 
@@ -641,7 +705,7 @@ function nodeBlock(n) {
   const practiced = S.sessions.filter((s) => sessionNodeIds(s).includes(n.id));
   const videos = videosOf(n);
   let html = `<div class="card">
-    <div class="kicker">${dot(n)}${k.label || ''} · ${AREAS[areaOf(n)].label}</div>
+    <div class="kicker">${dot(n)}${k.label || ''}</div>
     <h3>${h(n.title)}</h3>
     ${n.notes ? `<p class="text">${h(n.notes)}</p>` : ''}
     ${videos.length ? `<ul class="videos">${videos.map((v, i) =>
@@ -665,7 +729,6 @@ function nodeBlock(n) {
       <form data-form="edit-node" data-id="${n.id}">
         <label>Nome</label><input name="title" required value="${h(n.title)}">
         <label>Tipo</label><select name="kind">${kindOptions(n.kind)}</select>
-        ${areaField(n)}
         <label>Note</label><textarea name="notes">${h(n.notes)}</textarea>
         ${videoFields(videos)}
         <div class="row">
@@ -762,14 +825,6 @@ function kindOptions(sel) {
     `<option value="${k}" ${k === sel ? 'selected' : ''}>${v.label}</option>`).join('');
 }
 
-// Planet von Hand wählen, sonst ordnet areas.js die Technik nach ihrem Namen zu
-function areaField(n) {
-  if (!S.hasArea) return '';
-  const auto = n ? ` (${AREAS[window.BJJ_guessArea({ ...n, area: null }, S.nodes, S.edges)].label})` : '';
-  return `<label>Pianeta</label><select name="area"><option value="" ${n?.area ? '' : 'selected'}>Automatico${auto}</option>${Object.entries(AREAS).map(([k, v]) =>
-    `<option value="${k}" ${k === n?.area ? 'selected' : ''}>${v.label}</option>`).join('')}</select>`;
-}
-
 // Angefangene Eingaben über das Neuzeichnen retten (ausser im gerade abgeschickten Formular)
 const parked = new Map();
 let sentForm = null, sentFields = ''; // wer während des Speicherns weitertippt, verliert nichts
@@ -821,13 +876,13 @@ function renderTools() {
   const suggestions = [...S.nodes, ...S.template.filter((x) => !S.nodes.some((n) => sameTitle(n.title, x.title)))]
     .map((n) => n.title).sort((a, b) => a.localeCompare(b, 'it'));
   const newNode = `
-    <details class="card" id="new-node" open><summary>${inTemplate() ? 'Nuova tecnica nel modello' : 'Aggiungi una tecnica'}</summary>
+    <details class="card" id="new-node" open><summary>${inTemplate() ? 'Aggiungi nel modello' : 'Aggiungi alla mappa'}</summary>
       <form data-form="new-node">
+        <p id="spot-note" class="muted">${spotText()}</p>
         <label>Nome</label>
         <input name="title" required list="titles" autocomplete="off" placeholder="es. Armbar dalla guardia chiusa">
         <datalist id="titles">${suggestions.map((x) => `<option value="${h(x)}"></option>`).join('')}</datalist>
         <label>Tipo</label><select name="kind">${kindOptions('technik')}</select>
-        ${areaField()}
         <label>Note</label><textarea name="notes" placeholder="Dettagli, a cosa fare attenzione…"></textarea>
         ${videoFields()}
         ${inTemplate() ? '' : `<label>Fatta nella lezione del <span class="muted">(vuoto = nessuna lezione)</span></label>
@@ -928,12 +983,12 @@ $('#panel').addEventListener('submit', async (e) => {
   if (btn) btn.disabled = true;
   try {
     if (kind === 'new-node') {
-      const { title, kind: type, notes, date, area } = formData(f);
+      const { title, kind: type, notes, date } = formData(f);
       if (!title.trim()) return;
       if (date !== undefined) S.lessonDate = date === today() ? null : date;
-      await logNode({ title, kind: type, notes: notes.trim() || null, area }, readVideos(f), date);
+      await logNode({ title, kind: type, notes: notes.trim() || null }, readVideos(f), date);
     } else if (kind === 'edit-node') {
-      const { title, kind: type, notes, area } = formData(f);
+      const { title, kind: type, notes } = formData(f);
       if (!title.trim()) { toast('Scrivi un nome.', true); return; }
       const self = nodeById(f.dataset.id);
       if (!sameTitle(title, self?.title || '') && S.nodes.some((n) => n !== self && sameTitle(n.title, title))) {
@@ -941,7 +996,6 @@ $('#panel').addEventListener('submit', async (e) => {
       }
       await q(sb.from('nodes').update({
         title: title.trim(), kind: type, notes: notes.trim() || null, videos: readVideos(f),
-        ...(area === undefined ? {} : { area: area || null }),
       }).eq('id', f.dataset.id));
       sentForm = formKey(f);
       await loadNet({ keep: true }); moveView(); toast('Salvato');
