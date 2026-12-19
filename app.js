@@ -4,17 +4,20 @@ const linkError = /error_code=|error=/.test(location.hash + location.search);
 if (linkError) history.replaceState(null, '', location.pathname);
 const sb = supabase.createClient(window.BJJ_CONFIG.url, window.BJJ_CONFIG.key);
 
+const AREAS = window.BJJ_AREAS; // Planeten (areas.js)
 const KINDS = {
-  position:  { label: 'Posizione', color: '#5b8def' },
-  technik:   { label: 'Tecnica',  color: '#f2994a' },
-  uebergang: { label: 'Transizione', color: '#2ec4a6' },
-  konzept:   { label: 'Concetto',  color: '#bb6bd9' },
+  position:  { label: 'Posizione', size: 26 },
+  uebergang: { label: 'Transizione', size: 20 },
+  technik:   { label: 'Tecnica', size: 15 },
+  konzept:   { label: 'Concetto', size: 18 },
 };
 
 const S = {
   me: null, students: [], studentId: null,
   map: 'student',     // 'student' | 'template'
-  template: [],       // Titel und Typ aus der Vorlage, für Vorschläge
+  template: [],       // Neuronen der Vorlage, für Vorschläge
+  hasArea: false,     // gibt es die Spalte nodes.area (Planet von Hand wählen)?
+  layout: null,       // Planeten und Monde in Weltkoordinaten (layout.js)
   lessonDate: null,   // zuletzt gewähltes Datum beim Eintragen
   nodes: [], edges: [], sessions: [],
   sel: null,          // { type: 'node' | 'edge', id }
@@ -23,7 +26,7 @@ const S = {
   loading: false,     // Map wird gerade neu geladen
   retry: null,        // nach einem Ladefehler: was «Riprova» tun soll
 };
-let cy = null;
+let cy = null, space = null;
 
 // ---------- Helfer ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -35,6 +38,13 @@ const ownerId = () => (inTemplate() ? null : S.studentId);
 const hasMap = () => inTemplate() || !!S.studentId;
 const sameTitle = (a, b) => a.trim().toLocaleLowerCase('it') === b.trim().toLocaleLowerCase('it');
 const nodeById = (id) => S.nodes.find((n) => n.id === id);
+let areaCache = new Map();
+function areaOf(n) {
+  if (!areaCache.has(n.id)) areaCache.set(n.id, window.BJJ_guessArea(n, S.nodes, S.edges));
+  return areaCache.get(n.id);
+}
+const colorOf = (n) => `rgb(${AREAS[areaOf(n)].hot})`;
+const dot = (n) => `<span class="dot k-${n.kind}" style="--c:${colorOf(n)}"></span>`;
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD
 const fmtDate = (d) => new Date(d + 'T00:00:00').toLocaleDateString('it-IT',
   { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
@@ -116,7 +126,8 @@ async function start(session) {
 }
 
 async function loadTemplate() {
-  S.template = await q(sb.from('nodes').select('title, kind').is('student_id', null).order('title'));
+  S.template = await q(sb.from('nodes').select('*').is('student_id', null).order('title'));
+  if (S.template.some((n) => 'area' in n)) S.hasArea = true;
 }
 
 function renderSwitch() {
@@ -125,6 +136,7 @@ function renderSwitch() {
     b.setAttribute('aria-pressed', String(b.dataset.map === S.map)));
   $('#student-select').classList.toggle('hidden', !isTrainer() || inTemplate() || !S.students.length);
   renderLegend();
+  cy?.resize(); // die Kopfzeile kann höher geworden sein: sonst zielt das Antippen daneben
 }
 $('#map-switch').addEventListener('click', async (e) => {
   const map = e.target.closest('button')?.dataset.map;
@@ -133,6 +145,7 @@ $('#map-switch').addEventListener('click', async (e) => {
   S.map = map;
   S.lessonDate = null;
   localStorage.setItem('bjj-map', map);
+  loadNo++; // ein noch laufendes Laden darf die neue Karte nicht füllen
   clearNet();
   renderSwitch();
   if (reload) await loadTemplate().catch(() => {});
@@ -156,14 +169,20 @@ $('#student-select').addEventListener('change', (e) => {
   loadNet();
 });
 
+// Zeitleiste unten im Bild
+$('#graph-wrap').insertAdjacentHTML('beforeend', '<div id="timeline" class="hidden" role="group" aria-label="Lezioni nel tempo"></div>');
+
 // ---------- Daten laden ----------
 let loadNo = 0;
 // Alte Map sofort ausräumen, damit nichts beim falschen Schüler gespeichert wird
 function clearNet() {
   Object.assign(S, { nodes: [], edges: [], sessions: [], sel: null, connect: null, focusSession: null, loading: true, retry: null });
+  areaCache = new Map();
+  stopReplay();
   parked.clear();
   $('#panel-dynamic').innerHTML = '';
   cy?.elements().remove();
+  $('#timeline').classList.add('hidden');
   $('#empty').classList.add('hidden');
   $('#panel-tools').innerHTML = '';
   render();
@@ -191,6 +210,9 @@ async function loadNet({ keep = false } = {}) {
   }
   if (no !== loadNo) return; // inzwischen wurde eine andere Map gewählt
   Object.assign(S, { nodes, edges, sessions, loading: false, retry: null });
+  areaCache = new Map();
+  if (nodes.some((n) => 'area' in n)) S.hasArea = true;
+  if (S.focusSession && !sessions.some((x) => x.id === S.focusSession)) S.focusSession = null;
   if (S.sel?.type === 'node' && !nodeById(S.sel.id)) S.sel = null;
   if (S.sel?.type === 'edge' && !S.edges.some((e) => e.id === S.sel.id)) S.sel = null;
   drawGraph(fresh);
@@ -201,143 +223,227 @@ async function loadNet({ keep = false } = {}) {
 // ---------- Netz zeichnen ----------
 const STYLE = [
   { selector: 'node', style: {
-    'background-color': '#888', width: 'data(size)', height: 'data(size)',
-    'border-width': 2, 'border-color': '#0a0f1d',
-    label: 'data(label)', color: '#e6ecff', 'font-size': 'data(font)', 'min-zoomed-font-size': 7,
-    'text-valign': 'bottom', 'text-margin-y': 6, 'text-wrap': 'wrap', 'text-overflow-wrap': 'anywhere', 'text-max-width': 'data(wrap)',
-    'text-outline-color': '#0a0f1d', 'text-outline-width': 2,
-    'underlay-color': '#888', 'underlay-padding': 6, 'underlay-opacity': 0.18, 'underlay-shape': 'ellipse',
+    width: 'data(size)', height: 'data(size)', 'background-color': 'data(color)',
+    label: 'data(label)', color: '#e6edf6', 'font-size': 'data(font)', 'text-opacity': 'data(show)',
+    'text-valign': 'bottom', 'text-margin-y': 5, 'text-wrap': 'wrap', 'text-max-width': 'data(wrap)',
+    'text-outline-color': '#05070d', 'text-outline-width': 2,
+    'underlay-color': 'data(color)', 'underlay-padding': 5, 'underlay-opacity': 0.22, 'underlay-shape': 'ellipse',
     'transition-property': 'opacity, underlay-opacity, underlay-padding', 'transition-duration': '200ms',
   } },
-  ...Object.entries(KINDS).map(([k, v]) => ({
-    selector: `node[kind="${k}"]`, style: { 'background-color': v.color, 'underlay-color': v.color },
-  })),
+  { selector: 'node[kind="position"]', style: {
+    'background-fill': 'radial-gradient', 'background-gradient-stop-colors': 'data(shine)', 'background-gradient-stop-positions': '0 55 100',
+  } },
+  { selector: 'node[kind="uebergang"]', style: { 'background-color': '#0a101b', 'border-width': 'data(rim)', 'border-color': 'data(color)' } },
+  { selector: 'node[kind="technik"]', style: { 'background-color': '#ffffff' } },
+  { selector: 'node[kind="konzept"]', style: { shape: 'diamond' } },
   { selector: 'edge', style: {
-    width: 1.6, 'line-color': '#4a5f95', 'curve-style': 'bezier',
-    'target-arrow-shape': 'triangle', 'target-arrow-color': '#4a5f95', 'arrow-scale': 0.8,
-    label: 'data(label)', 'font-size': 'data(font)', 'min-zoomed-font-size': 7, color: '#8a97b8', 'text-opacity': 'data(show)', 'text-rotation': 'autorotate',
-    'text-background-color': '#0a0f1d', 'text-background-opacity': (e) => 0.8 * e.data('show'), 'text-background-padding': 2,
-    'transition-property': 'opacity, line-color, width', 'transition-duration': '200ms',
+    width: 'data(w)', 'line-color': '#ffffff', 'line-opacity': 'data(dim)', 'curve-style': 'straight',
+    label: 'data(label)', 'font-size': 'data(font)', color: '#c3cede', 'text-opacity': 'data(show)', 'text-rotation': 'autorotate',
+    'text-background-color': '#05070d', 'text-background-opacity': (e) => 0.8 * e.data('show'), 'text-background-padding': 2,
+    'transition-property': 'opacity, line-opacity', 'transition-duration': '200ms',
   } },
-  { selector: 'node.last', style: {
-    'border-color': '#ffd166', 'border-width': 3,
-    'underlay-color': '#ffd166', 'underlay-opacity': 0.35, 'underlay-padding': 10,
-  } },
-  { selector: 'node.active', style: { 'underlay-opacity': 0.45, 'underlay-padding': 12, 'font-weight': 'bold' } },
+  { selector: 'node.last', style: { color: '#ffffff', 'font-weight': 'bold', 'underlay-color': '#ffffff', 'underlay-opacity': 0.4, 'underlay-padding': 8 } },
+  { selector: 'edge.last', style: { 'line-opacity': 0.95 } },
+  { selector: 'node.active', style: { color: '#ffffff', 'font-weight': 'bold', 'underlay-opacity': 0.5, 'underlay-padding': 10 } },
   { selector: 'edge.active', style: {
-    'line-color': '#9fb7ff', 'target-arrow-color': '#9fb7ff', width: 2.8, color: '#e6ecff',
+    'line-opacity': 1, 'target-arrow-shape': 'triangle', 'target-arrow-color': '#ffffff', 'arrow-scale': 0.8, color: '#ffffff',
   } },
-  { selector: '.faded', style: { opacity: 0.12 } },
-  { selector: 'node.source', style: { 'border-color': '#ffd166', 'border-style': 'dashed', 'border-width': 4 } },
+  { selector: '.faded', style: { opacity: 0.16 } },
+  { selector: 'node.chosen', style: { 'outline-width': 2, 'outline-color': '#ffffff', 'outline-offset': 4 } },
+  { selector: 'node.source', style: { 'outline-width': 3, 'outline-color': '#ffb27d', 'outline-style': 'dashed', 'outline-offset': 4 } },
 ];
 
 function drawGraph(fit) {
+  const L = S.layout = window.BJJ_layout(S.nodes, S.edges, areaOf);
   const els = [
-    ...S.nodes.map((n) => ({
-      group: 'nodes',
-      data: { id: n.id, label: n.title, kind: n.kind, size: 26, font: 11, wrap: 130 },
-      position: n.pos_x != null ? { x: n.pos_x, y: n.pos_y } : undefined,
-    })),
+    ...S.nodes.map((n) => {
+      const hot = AREAS[areaOf(n)].hot;
+      return {
+        group: 'nodes', position: { ...L.pos[n.id] },
+        data: { id: n.id, label: n.title, kind: n.kind, color: `rgb(${hot})`, shine: `#ffffff rgb(${hot}) rgb(${hot.split(',').map((x) => Math.round(x * 0.55)).join(',')})`,
+          size: KINDS[n.kind]?.size || 15, rim: 4, font: 14, wrap: 130, show: 1 },
+      };
+    }),
     ...S.edges.map((e) => ({
       group: 'edges',
-      data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 9, show: 1 },
+      data: { id: e.id, source: e.source_id, target: e.target_id, label: e.label || '', font: 11, show: 0, w: 1.3, dim: 0.5 },
     })),
   ];
   if (!cy) {
-    cy = cytoscape({ container: $('#graph'), style: STYLE, minZoom: 0.08, maxZoom: 3, wheelSensitivity: 0.3 });
+    space = window.BJJ_space($('#space'));
+    cy = cytoscape({ container: $('#graph'), style: STYLE, minZoom: 0.06, maxZoom: 3, wheelSensitivity: 0.3, autoungrabify: true, boxSelectionEnabled: false });
     bindGraph();
   }
+  cy.stop();
   const view = { zoom: cy.zoom(), pan: { ...cy.pan() } };
   cy.elements().remove();
   cy.add(els);
-  cy.autoungrabify(!isTrainer());
-
-  // Neuronen ohne gespeicherte Position automatisch anordnen
-  const missing = cy.nodes().filter((n) => nodeById(n.id())?.pos_x == null);
-  if (missing.length) {
-    const placed = cy.nodes().difference(missing).lock();
-    cy.layout({ name: 'cose', animate: false, nodeRepulsion: 9000, idealEdgeLength: 90 }).run();
-    placed.unlock();
-    if (isTrainer()) savePositions(missing);
-    fit = true;
-  }
-  if (fit && cy.nodes().length) {
-    cy.viewport(viewFor(cy.elements(), 1.4));
-  } else {
-    cy.viewport(view);
-  }
+  space.setMap(L, AREAS);
+  renderTimeline();
+  cy.viewport(fit ? homeView() : view);
+  syncSpace();
   $('#empty').innerHTML = inTemplate()
     ? 'Il modello è ancora vuoto.<br><span class="muted">Aggiungi la prima tecnica.</span>'
     : 'La mappa è ancora vuota.<br><span class="muted">Qui compaiono le tecniche fatte a lezione.</span>';
   $('#empty').classList.toggle('hidden', S.nodes.length > 0 || !hasMap());
   applyClasses();
 }
+const syncSpace = () => space?.setView({ zoom: cy.zoom(), pan: cy.pan() });
 
 function applyClasses() {
   if (!cy) return;
-  cy.elements().removeClass('faded active last source');
-  sessionNodeIds(S.sessions[0]).forEach((id) => cy.getElementById(id).addClass('last'));
+  cy.elements().removeClass('faded active last source chosen');
+  const inLesson = (s) => {
+    const ns = cy.collection(sessionNodeIds(s).map((id) => cy.getElementById(id)));
+    return ns.union(ns.edgesWith(ns));
+  };
+  inLesson(S.sessions[0]).addClass('last');
   let focus = null;
   if (S.sel?.type === 'node') {
-    focus = cy.getElementById(S.sel.id).closedNeighborhood();
+    focus = cy.getElementById(S.sel.id).addClass('chosen').closedNeighborhood();
   } else if (S.sel?.type === 'edge') {
     const e = cy.getElementById(S.sel.id);
     focus = e.union(e.connectedNodes());
   } else if (S.focusSession) {
-    const s = S.sessions.find((x) => x.id === S.focusSession);
-    const ns = cy.collection(sessionNodeIds(s).map((id) => cy.getElementById(id)));
-    focus = ns.union(ns.edgesWith(ns));
+    focus = inLesson(S.sessions.find((x) => x.id === S.focusSession));
   }
   if (focus && focus.length) {
     cy.elements().addClass('faded');
     focus.removeClass('faded').addClass('active');
   }
   if (S.connect) cy.getElementById(S.connect.from).addClass('source');
+  markTimeline();
   rescale();
 }
 
-// Grosse Netze: Positionen und Ausgewähltes bleiben auch herausgezoomt lesbar
+// Monde und Schrift bleiben auch herausgezoomt erkennbar; Namen erscheinen, sobald Platz ist
 const BIG_NET = 30;
 function rescale() {
-  const z = cy.zoom();
+  const z = cy.zoom(), big = S.nodes.length > BIG_NET;
   cy.batch(() => {
     cy.nodes().forEach((n) => {
-      const pos = n.data('kind') === 'position';
-      const readable = pos || S.nodes.length <= BIG_NET || n.hasClass('active');
-      const font = readable ? Math.max(11, 10 / z) : 11;
-      n.data({ size: Math.max(pos ? 30 : 26, (pos ? 14 : 8) / z), font, wrap: font * 12 });
+      const size = KINDS[n.data('kind')]?.size || 15;
+      const on = n.hasClass('active') || (n.hasClass('last') && !cy.$('.active').length);
+      const font = Math.max(14, (on ? 11.5 : 10.5) / z);
+      const px = Math.max(size, size * (cy.width() < 600 && S.nodes.length <= 25 ? 0.65 : 0.42) / z);
+      n.data({ size: px, rim: px * 0.2, font, wrap: font * 9, show: on || z >= 0.72 || (!big && z >= 0.5) ? 1 : 0 });
     });
+    declutter(z);
     cy.edges().forEach((e) => {
-      const on = e.hasClass('active');
-      e.data({ font: on ? Math.max(9, 8.5 / z) : 9, show: on || 9 * z >= 7 ? 1 : 0 });
+      const on = e.hasClass('active'), last = e.hasClass('last');
+      e.data({ w: (on || last ? 2.4 : 1.2) / Math.min(1, z) * Math.min(1, Math.max(0.5, z)), dim: big ? 0.22 : 0.5,
+        font: Math.max(11, 9.5 / z), show: on && (z >= 0.45 || S.sel?.type === 'edge') ? 1 : 0 });
     });
   });
 }
 
-// Ausschnitt, der die Elemente über der Legende zeigt
-function viewFor(eles, maxZoom) {
-  const bb = eles.boundingBox({ includeLabels: false, includeUnderlays: false });
-  const w = cy.width(), h = cy.height() - $('#legend').offsetHeight - 10;
-  const pad = w < 600 ? 20 : 45;
-  const zoom = Math.max(cy.minZoom(), Math.min(maxZoom, (w - 2 * pad) / (bb.w || 1), (h - 2 * pad) / (bb.h || 1)));
-  return { zoom, pan: { x: w / 2 - zoom * (bb.x1 + bb.w / 2), y: h / 2 - zoom * (bb.y1 + bb.h / 2) } };
+// Namen, die sich herausgezoomt überdecken würden, ausblenden (im Panel stehen sie ohnehin)
+function declutter(z) {
+  const box = (x, y, w, h) => ({ x1: x - w / 2, x2: x + w / 2, y1: y, y2: y + h });
+  const taken = z < 0.6 ? S.layout.planets.map((p) => box(p.x, p.y + p.r * 0.5, 62 / z, p.r * 0.5 + 16 / z)) : [];
+  const rank = (n) => (n.hasClass('chosen') ? 0 : n.hasClass('active') ? 1 : n.hasClass('last') ? 2 : 3);
+  cy.nodes().filter((n) => n.data('show') === 1).sort((a, b) => rank(a) - rank(b)).forEach((n) => {
+    const { font, wrap, size, label } = n.data(), { x, y } = n.position();
+    const w = label.length * font * 0.55, b = box(x, y + size / 2 + 4, Math.min(w, wrap), Math.ceil(w / wrap) * font * 1.15);
+    if (rank(n) && taken.some((t) => b.x1 < t.x2 && b.x2 > t.x1 && b.y1 < t.y2 && b.y2 > t.y1)) n.data('show', 0);
+    else taken.push(b);
+  });
 }
 
-// In grossen Netzen zur Auswahl fahren, ohne Auswahl (oder beim Verbinden) alles zeigen
+// Höhe, die Legende und Zeitleiste unten im Bild verdecken
+function bottomInset() {
+  const bottom = $('#graph').getBoundingClientRect().bottom;
+  return ['#legend', '#timeline'].reduce((m, id) => {
+    const b = $(id).getBoundingClientRect();
+    return b.height && b.top > bottom - 200 && b.top < bottom ? Math.max(m, bottom - b.top) : m;
+  }, 0);
+}
+const topInset = () => Math.max(0, $('#app header').getBoundingClientRect().bottom - $('#graph').getBoundingClientRect().top);
+// Ausschnitt, der den Kasten zwischen Kopfzeile und Zeitleiste zeigt
+function viewForBox(bb, maxZoom) {
+  const top = topInset(), w = cy.width(), h = cy.height() - bottomInset() - top;
+  const pad = w < 600 ? 14 : 36;
+  const zoom = Math.max(cy.minZoom(), Math.min(maxZoom, (w - 2 * pad) / (bb.w || 1), (h - 2 * pad) / (bb.h || 1)));
+  return { zoom, pan: { x: w / 2 - zoom * (bb.x1 + bb.w / 2), y: top + h / 2 - zoom * (bb.y1 + bb.h / 2) } };
+}
+const viewFor = (eles, maxZoom) => viewForBox(eles.boundingBox({ includeLabels: false, includeUnderlays: false }), maxZoom);
+// Startansicht: das ganze System; auf schmalen Bildschirmen nur Planeten mit Monden, damit man etwas lesen kann
+function homeView() {
+  const all = S.layout.planets, used = all.filter((p) => p.count);
+  const ps = cy.width() < 600 && used.length ? used : all;
+  const x1 = Math.min(...ps.map((p) => p.x - p.R)), y1 = Math.min(...ps.map((p) => p.y - p.R));
+  const x2 = Math.max(...ps.map((p) => p.x + p.R)), y2 = Math.max(...ps.map((p) => p.y + p.R));
+  return viewForBox({ x1, y1, w: x2 - x1, h: y2 - y1 }, 1.2);
+}
+
+// Zur Auswahl fahren, ohne Auswahl (oder beim Verbinden) alles zeigen
 function moveView() {
   if (!cy || !S.nodes.length || $('#new-session')?.open) return;
   const active = cy.elements('.active');
-  if (S.nodes.length <= BIG_NET) { // kleine Netze nur bewegen, wenn Nachbarn aus dem Bild fallen
-    const b = active.length ? active.renderedBoundingBox({ includeLabels: false, includeUnderlays: false }) : null;
-    if (!b || (b.x1 >= 0 && b.y1 >= 0 && b.x2 <= cy.width() && b.y2 <= cy.height() - $('#legend').offsetHeight)) return;
-    cy.stop().animate(viewFor(active, cy.zoom()), { duration: 350 });
-    return;
+  if (active.length && !S.connect && cy.zoom() >= 0.5) { // schon gut lesbar: nur bewegen, wenn etwas aus dem Bild fällt
+    const b = active.renderedBoundingBox({ includeLabels: false, includeUnderlays: false });
+    if (b.x1 >= 0 && b.y1 >= topInset() && b.x2 <= cy.width() && b.y2 <= cy.height() - bottomInset()) return;
   }
-  const v = viewFor(S.connect || !active.length ? cy.elements() : active, 1.2);
+  const v = S.connect || !active.length ? homeView() : viewFor(active, 1.1);
   cy.stop().animate({ zoom: v.zoom, pan: v.pan }, { duration: 350 });
 }
 
+// ---------- Zeitleiste: die Lektionen in ihrer Reihenfolge ----------
+let replay = null;
+function stopReplay() {
+  clearTimeout(replay); replay = null;
+  const b = $('#timeline [data-tl="play"]');
+  if (b) b.textContent = 'Rivedi';
+}
+function renderTimeline() {
+  const t = $('#timeline');
+  t.classList.toggle('hidden', inTemplate() || !S.sessions.length);
+  t.innerHTML = `${S.sessions.length > 1 ? `<button type="button" class="ghost" data-tl="play">${replay ? 'Pausa' : 'Rivedi'}</button>` : ''}
+    <div class="dates">${[...S.sessions].reverse().map((s) =>
+      `<button type="button" data-tl="${s.id}" aria-label="Lezione di ${fmtDate(s.session_date)}">${new Date(s.session_date + 'T00:00:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'short' })}</button>`).join('')}</div>
+    ${isTrainer() ? '<button type="button" data-tl="add">Aggiungi lezione</button>' : ''}`;
+}
+function markTimeline() {
+  const on = S.focusSession || (S.sel ? null : S.sessions[0]?.id);
+  $('#timeline').querySelectorAll('.dates button').forEach((b) => {
+    const hit = b.dataset.tl === on;
+    if (hit && b.getAttribute('aria-pressed') !== 'true') {
+      const row = b.parentElement;
+      row.scrollLeft = b.offsetLeft - row.offsetLeft - (row.clientWidth - b.offsetWidth) / 2;
+    }
+    b.setAttribute('aria-pressed', String(hit));
+  });
+}
+function showLesson(id) {
+  S.sel = null; S.connect = null; S.focusSession = id;
+  applyClasses(); render(); moveView();
+  $('#panel').scrollTop = 0;
+}
+$('#timeline').addEventListener('click', (e) => {
+  const what = e.target.closest('[data-tl]')?.dataset.tl;
+  if (!what) return;
+  if (what === 'add') {
+    stopReplay();
+    S.focusSession = null; S.connect = null;
+    const d = $('#new-session');
+    d.open = true;
+    applyClasses(); render();
+    d.scrollIntoView({ block: 'start' });
+    return;
+  }
+  if (what !== 'play') { stopReplay(); showLesson(what); return; }
+  if (replay) { stopReplay(); return; }
+  const ids = S.sessions.map((s) => s.id).reverse();
+  e.target.textContent = 'Pausa';
+  const step = (i) => {
+    showLesson(ids[i]);
+    replay = setTimeout(() => (i + 1 < ids.length ? step(i + 1) : stopReplay()), 1800);
+  };
+  step(0);
+});
+
 function bindGraph() {
+  cy.on('tap', stopReplay);
   cy.on('tap', 'node', async (e) => {
     const id = e.target.id();
     if (S.connect) {
@@ -370,58 +476,28 @@ function bindGraph() {
     S.sel = null; S.focusSession = null; S.connect = null;
     applyClasses(); render(); moveView();
   });
-  cy.on('dragfree', 'node', (e) => { if (isTrainer()) savePositions(e.target); });
   cy.on('zoom', rescale);
+  cy.on('viewport resize', syncSpace);
   let width = cy.width();
   window.addEventListener('resize', () => {
-    cy.resize();
-    if (cy.width() === width || !S.nodes.length) return;
+    cy.resize(); space.resize(); syncSpace();
+    if (cy.width() === width) return;
     width = cy.width(); // Handy gedreht oder Fenster verändert: neu einpassen
     const active = cy.elements('.active');
-    cy.viewport(viewFor(S.nodes.length > BIG_NET && active.length ? active : cy.elements(), 1.4));
+    cy.viewport(active.length && !S.connect ? viewFor(active, 1.1) : homeView());
   });
 }
 
 function renderLegend() {
   $('#legend').innerHTML =
-    Object.values(KINDS).map((k) => `<span style="--c:${k.color}">${k.label}</span>`).join('') +
+    Object.entries(KINDS).map(([k, v]) => `<span class="k-${k}">${v.label}</span>`).join('') +
     (inTemplate() ? '' : '<span class="last">Ultima lezione</span>');
 }
 
 // ---------- Schreiben (nur Trainer) ----------
-async function savePositions(coll) {
-  const done = await Promise.all(coll.map((n) => {
-    const { x, y } = n.position();
-    const node = nodeById(n.id());
-    if (node) Object.assign(node, { pos_x: x, pos_y: y });
-    return sb.from('nodes').update({ pos_x: x, pos_y: y }).eq('id', n.id());
-  }));
-  const bad = done.find((r) => r.error);
-  if (bad) toast('Posizione non salvata. ' + errText(bad.error), true);
-}
-
 async function addNode(fields) {
-  // Neues Neuron neben das gewählte setzen, sonst in die Mitte der Ansicht
-  let pos;
-  const anchor = S.sel?.type === 'node' && cy.getElementById(S.sel.id);
-  if (anchor && anchor.length) {
-    const p = anchor.position();
-    const a = Math.random() * Math.PI * 2;
-    pos = { x: p.x + Math.cos(a) * 110, y: p.y + Math.sin(a) * 110 };
-  } else {
-    const ext = cy.extent();
-    pos = { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 };
-  }
-  // Freien Platz in der Nähe suchen, damit Neuronen nicht aufeinander liegen
-  const start = pos;
-  const gap = (p) => cy.nodes().reduce((m, n) => Math.min(m, Math.hypot(n.position('x') - p.x, n.position('y') - p.y)), Infinity);
-  for (let i = 1, best = gap(pos); i < 200 && best < 95; i++) {
-    const a = i * 2.4, r = 45 * Math.sqrt(i);
-    const p = { x: start.x + Math.cos(a) * r, y: start.y + Math.sin(a) * r };
-    if (gap(p) > best) { pos = p; best = gap(p); }
-  }
-  const node = await q(sb.from('nodes')
-    .insert({ ...fields, student_id: ownerId(), pos_x: pos.x, pos_y: pos.y }).select().single());
+  // Den Platz am Himmel rechnet layout.js aus, gespeichert wird er nicht
+  const node = await q(sb.from('nodes').insert({ ...fields, student_id: ownerId() }).select().single());
   S.sel = { type: 'node', id: node.id };
   return node;
 }
@@ -430,7 +506,7 @@ async function addNode(fields) {
 const joinText = (a, b) => (a && b ? (`\n${a}\n`.includes(`\n${b}\n`) ? a : a + '\n' + b) : a || b || null);
 
 // Technik eintragen: neu anlegen oder die vorhandene ergänzen, auf Wunsch gleich in die Lektion des Tages
-async function logNode({ title, kind, notes }, videos, date) {
+async function logNode({ title, kind, notes, area }, videos, date) {
   // Schüler und Lektionen vor dem ersten Warten festhalten: die Auswahl kann inzwischen wechseln
   const owner = ownerId();
   const lesson = date ? await findLesson(owner, date) : null;
@@ -444,14 +520,14 @@ async function logNode({ title, kind, notes }, videos, date) {
   if (old) {
     const merged = [...videosOf(old), ...videos.filter((v) => !videosOf(old).some((x) => x.url === v.url))];
     if (merged.length > MAX_VIDEOS) { toast(`Massimo ${MAX_VIDEOS} video per tecnica.`, true); return; }
-    if (notes || videos.length) {
+    if (notes || videos.length || area) {
       await q(sb.from('nodes').update({
-        notes: joinText(old.notes, notes), videos: merged,
+        notes: joinText(old.notes, notes), videos: merged, ...(area ? { area } : {}),
       }).eq('id', id));
     }
     S.sel = { type: 'node', id };
   } else {
-    id = (await addNode({ title: title.trim(), kind, notes, videos })).id;
+    id = (await addNode({ title: title.trim(), kind, notes, videos, ...(area ? { area } : {}) })).id;
   }
   if (date) {
     const s = lesson
@@ -467,7 +543,7 @@ async function logNode({ title, kind, notes }, videos, date) {
   $('#new-node')?.scrollIntoView({ block: 'start' });
   if (matchMedia('(pointer: fine)').matches) $('#new-node [name="title"]')?.focus();
   const here = cy.getElementById(id);
-  if (here.length && S.nodes.length > 1) cy.stop().animate(viewFor(cy.elements(), 1.4), { duration: 300 });
+  if (here.length) cy.stop().animate(homeView(), { duration: 300 });
   toast(old ? `«${old.title}» era già nella mappa: aggiornata` : `«${title.trim()}» aggiunta`);
 }
 
@@ -543,7 +619,7 @@ function chipNode(id, extra = '') {
   const n = nodeById(id);
   if (!n) return '';
   return `<button class="chip" data-act="select-node" data-id="${n.id}">
-    <span class="dot" style="--c:${KINDS[n.kind]?.color}"></span>${h(n.title)}${extra}</button>`;
+    ${dot(n)}${h(n.title)}${extra}</button>`;
 }
 
 function sessionBlock(s, kicker) {
@@ -565,7 +641,7 @@ function nodeBlock(n) {
   const practiced = S.sessions.filter((s) => sessionNodeIds(s).includes(n.id));
   const videos = videosOf(n);
   let html = `<div class="card">
-    <div class="kicker"><span class="dot" style="--c:${k.color}"></span>${k.label || ''}</div>
+    <div class="kicker">${dot(n)}${k.label || ''} · ${AREAS[areaOf(n)].label}</div>
     <h3>${h(n.title)}</h3>
     ${n.notes ? `<p class="text">${h(n.notes)}</p>` : ''}
     ${videos.length ? `<ul class="videos">${videos.map((v, i) =>
@@ -589,6 +665,7 @@ function nodeBlock(n) {
       <form data-form="edit-node" data-id="${n.id}">
         <label>Nome</label><input name="title" required value="${h(n.title)}">
         <label>Tipo</label><select name="kind">${kindOptions(n.kind)}</select>
+        ${areaField(n)}
         <label>Note</label><textarea name="notes">${h(n.notes)}</textarea>
         ${videoFields(videos)}
         <div class="row">
@@ -685,6 +762,14 @@ function kindOptions(sel) {
     `<option value="${k}" ${k === sel ? 'selected' : ''}>${v.label}</option>`).join('');
 }
 
+// Planet von Hand wählen, sonst ordnet areas.js die Technik nach ihrem Namen zu
+function areaField(n) {
+  if (!S.hasArea) return '';
+  const auto = n ? ` (${AREAS[window.BJJ_guessArea({ ...n, area: null }, S.nodes, S.edges)].label})` : '';
+  return `<label>Pianeta</label><select name="area"><option value="" ${n?.area ? '' : 'selected'}>Automatico${auto}</option>${Object.entries(AREAS).map(([k, v]) =>
+    `<option value="${k}" ${k === n?.area ? 'selected' : ''}>${v.label}</option>`).join('')}</select>`;
+}
+
 // Angefangene Eingaben über das Neuzeichnen retten (ausser im gerade abgeschickten Formular)
 const parked = new Map();
 let sentForm = null, sentFields = ''; // wer während des Speicherns weitertippt, verliert nichts
@@ -742,6 +827,7 @@ function renderTools() {
         <input name="title" required list="titles" autocomplete="off" placeholder="es. Armbar dalla guardia chiusa">
         <datalist id="titles">${suggestions.map((x) => `<option value="${h(x)}"></option>`).join('')}</datalist>
         <label>Tipo</label><select name="kind">${kindOptions('technik')}</select>
+        ${areaField()}
         <label>Note</label><textarea name="notes" placeholder="Dettagli, a cosa fare attenzione…"></textarea>
         ${videoFields()}
         ${inTemplate() ? '' : `<label>Fatta nella lezione del <span class="muted">(vuoto = nessuna lezione)</span></label>
@@ -758,7 +844,7 @@ function renderTools() {
         <label>Obiettivo per la prossima volta</label><textarea name="next_focus"></textarea>
         <label>Tecniche allenate <span class="muted">(o toccale nella mappa)</span></label>
         <div class="checklist">${sorted.length ? sorted.map((n) =>
-          `<label><input type="checkbox" name="n" value="${n.id}"><span class="dot" style="--c:${KINDS[n.kind]?.color}"></span>${h(n.title)}</label>`
+          `<label><input type="checkbox" name="n" value="${n.id}">${dot(n)}${h(n.title)}</label>`
         ).join('') : '<span class="muted">Ancora nessuna tecnica</span>'}</div>
         <div class="row"><button type="submit">Salva lezione</button></div>
       </form>
@@ -778,6 +864,8 @@ function renderTools() {
 const formData = (f) => Object.fromEntries(new FormData(f).entries());
 const orNull = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v === '' ? null : v]));
 
+// Wer in ein Formular tippt, will nicht, dass „Rivedi“ weiterläuft
+$('#panel').addEventListener('focusin', (e) => { if (e.target.form) stopReplay(); });
 $('#panel').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
@@ -789,6 +877,7 @@ $('#panel').addEventListener('click', async (e) => {
     if (rows.length <= 1) b.remove();
     return;
   }
+  stopReplay();
   if (act === 'retry') { const again = S.retry; clearNet(); again?.(); return; }
   if (act === 'select-node') {
     S.sel = { type: 'node', id }; S.focusSession = null;
@@ -813,6 +902,7 @@ $('#panel').addEventListener('click', async (e) => {
     S.focusSession = null; await loadNet({ keep: true }); return;
   }
   applyClasses(); render(); moveView();
+  if (document.activeElement === document.body) $('#panel-dynamic').focus({ preventScroll: true });
 });
 
 // Vorschlag übernommen: Typ aus der Vorlage setzen
@@ -838,12 +928,12 @@ $('#panel').addEventListener('submit', async (e) => {
   if (btn) btn.disabled = true;
   try {
     if (kind === 'new-node') {
-      const { title, kind: type, notes, date } = formData(f);
+      const { title, kind: type, notes, date, area } = formData(f);
       if (!title.trim()) return;
       if (date !== undefined) S.lessonDate = date === today() ? null : date;
-      await logNode({ title, kind: type, notes: notes.trim() || null }, readVideos(f), date);
+      await logNode({ title, kind: type, notes: notes.trim() || null, area }, readVideos(f), date);
     } else if (kind === 'edit-node') {
-      const { title, kind: type, notes } = formData(f);
+      const { title, kind: type, notes, area } = formData(f);
       if (!title.trim()) { toast('Scrivi un nome.', true); return; }
       const self = nodeById(f.dataset.id);
       if (!sameTitle(title, self?.title || '') && S.nodes.some((n) => n !== self && sameTitle(n.title, title))) {
@@ -851,9 +941,10 @@ $('#panel').addEventListener('submit', async (e) => {
       }
       await q(sb.from('nodes').update({
         title: title.trim(), kind: type, notes: notes.trim() || null, videos: readVideos(f),
+        ...(area === undefined ? {} : { area: area || null }),
       }).eq('id', f.dataset.id));
       sentForm = formKey(f);
-      await loadNet({ keep: true }); toast('Salvato');
+      await loadNet({ keep: true }); moveView(); toast('Salvato');
     } else if (kind === 'connect') {
       S.connect = { from: S.sel.id, label: formData(f).label.trim() };
       sentForm = formKey(f);

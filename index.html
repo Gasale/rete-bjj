@@ -4,15 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#05070d">
   <title>Rete BJJ</title>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=8">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js" integrity="sha384-FwcSWLQVADltHPNUvAcFYVAWQOxfo21+ooyn1d4/w2k41CctUzs4Fn9o3nO11RE7" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.35.1/dist/cytoscape.min.js" integrity="sha384-pT6fKPailJifTmIa6GL1xAvPlHg4V4qSyBkIqkm+5COPhcCegbxvDjXt81Pgm3uU" crossorigin="anonymous"></script>
 </head>
 <body>
   <section id="login" class="screen hidden">
     <div class="login-card">
-      <div class="logo">◉</div>
+      <div class="sun big" aria-hidden="true"></div>
       <h1>Rete BJJ</h1>
       <p class="muted">Accesso solo su invito. Inserisci la tua e-mail: riceverai un link di accesso.</p>
       <form id="login-form">
@@ -25,7 +26,7 @@
 
   <section id="app" class="screen hidden">
     <header>
-      <div class="brand">◉ Rete BJJ</div>
+      <div class="brand"><span class="sun" aria-hidden="true"></span>Rete BJJ</div>
       <div id="map-switch" class="hidden" role="group" aria-label="Scegli mappa">
         <button type="button" data-map="student">Mappa allievo</button>
         <button type="button" data-map="template">Modello</button>
@@ -36,18 +37,22 @@
     </header>
     <main>
       <div id="graph-wrap">
+        <div id="space" aria-hidden="true"></div>
         <div id="graph"></div>
         <div id="empty" class="hidden">La mappa è ancora vuota.<br><span class="muted">Qui compaiono le tecniche fatte a lezione.</span></div>
         <div id="legend"></div>
       </div>
       <aside id="panel">
-        <div id="panel-dynamic"></div>
+        <div id="panel-dynamic" tabindex="-1"></div>
         <div id="panel-tools"></div>
       </aside>
     </main>
   </section>
 
-  <script src="config.js?v=7"></script>
-  <script src="app.js?v=7"></script>
+  <script src="config.js?v=8"></script>
+  <script src="areas.js?v=8"></script>
+  <script src="layout.js?v=8"></script>
+  <script src="space.js?v=8"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>
